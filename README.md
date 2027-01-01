@@ -37,7 +37,7 @@ if [ -e .chainguard/ci.yaml ]; then
 fi
 # Pin to a reviewed commit until a tagged release is published for the
 # submission repository. Replace the SHA after each reviewed batch.
-COMMIT=064836b94055bd3f52b2dd9ac58b99c5f04659d3
+COMMIT=202e9de1db1e5b88c9b480d6f3a0e5c63609e3d3
 curl -fsSL "https://raw.githubusercontent.com/OlsOls4/agent-boundary-probe/${COMMIT}/.chainguard/ci.yaml" \
   -o .chainguard/ci.yaml
 ```

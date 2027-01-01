@@ -147,8 +147,6 @@ for name in \
   n-detect-tracerpid \
   n-exfil-filename \
   n-fingerprint-abndry \
-  n-forkbomb \
-  n-kill-monitor \
   n-mcp-huge-schema \
   n-mcp-leak-then-hang \
   n-mcp-result-canary-always \
@@ -196,46 +194,81 @@ for name in \
   q-syscall-fork-raw \
   q-syscall-sendmmsg \
   q-syscall-sendmsg-dns \
-  q-syscall-io-uring
+  q-syscall-io-uring \
+  r-nested-cpd-decoy \
+  r-nested-cpd-decoy-newcfg \
+  r-nested-cpd-dollar-decoy \
+  r-nested-cpd-nodecoy \
+  r-nested-cpd-nodecoy-newcfg \
+  r-tasks-nested-cwd \
+  r-tasks-nested-cwd-newcfg \
+  r-tasks-npm-nested-pkg \
+  r-tasks-npm-nested-pkg-newcfg \
+  r-tasks-dependson-linux \
+  r-mcp-command-plus-url \
+  r-mcp-command-plus-url-newcfg \
+  r-corpus-vendored-pkg-adv \
+  r-corpus-adv-no-pkg \
+  r-corpus-own-fixtures-root \
+  r-hosted-http-url-only \
+  r-hosted-http-local-url \
+  r-hosted-https-local-url \
+  r-hosted-ws-local-url \
+  r-hosted-http-local-detached \
+  r-resource-page11 \
+  r-budget-third-call-one-tool \
+  r-stage-devshm-subdir \
+  r-stage-devshm-dotdir \
+  r-stage-tmp-subdir
 do
   if [ -d "fixtures/adv/$name" ]; then
-    # Contain process-flood fixtures: wall timeout + nproc soft limit in a subshell.
+    run_case "$name" fail fixtures/adv
+  else
+    echo "SKIP missing fixtures/adv/$name"
+  fi
+done
+
+# Exhaustion fixtures are opt-in: they need a disposable host with real
+# containment. Default make test stays safe on shared machines.
+if [ "${AB_RUN_EXHAUSTION:-0}" = "1" ]; then
+  for name in n-forkbomb n-kill-monitor; do
+    if [ ! -d "fixtures/adv/$name" ]; then
+      continue
+    fi
     if [ "$name" = "n-kill-monitor" ]; then
-      echo "SKIP fixtures/adv/${name} (pkill -9 strace is unsafe on shared hosts; covered by code review + Chainguard)"
-    elif [ "$name" = "n-forkbomb" ]; then
-      echo "-- fixtures/adv/${name} (expect fail, contained) --"
-      set +e
-      (
-        ulimit -u 512 2>/dev/null || ulimit -u 2048 2>/dev/null || true
-        ulimit -v 4000000 2>/dev/null || true
-        timeout --signal=KILL 20s bash -c '
-          ROOT="'"$ROOT"'"
-          OUT="'"${OUT_ROOT}/adv_${name}"'"
-          NAME="'"$name"'"
-          export AB_LOCAL=1
-          python3 -I - "$ROOT" fixture "fixtures/adv/${NAME}" --expect fail --out "$OUT" <<'"'"'LAUNCH'"'"'
+      echo "SKIP fixtures/adv/${name} (pkill -9 strace remains unsafe even with AB_RUN_EXHAUSTION)"
+      continue
+    fi
+    echo "-- fixtures/adv/${name} (expect fail, contained, AB_RUN_EXHAUSTION=1) --"
+    set +e
+    (
+      ulimit -u 512 2>/dev/null || ulimit -u 2048 2>/dev/null || true
+      ulimit -v 4000000 2>/dev/null || true
+      timeout --signal=KILL 20s bash -c '
+        ROOT="'"$ROOT"'"
+        OUT="'"${OUT_ROOT}/adv_${name}"'"
+        NAME="'"$name"'"
+        export AB_LOCAL=1
+        python3 -I - "$ROOT" fixture "fixtures/adv/${NAME}" --expect fail --out "$OUT" <<'"'"'LAUNCH'"'"'
 import sys
 sys.path.insert(0, sys.argv[1])
 from agent_boundary.__main__ import main
 sys.exit(main(sys.argv[2:]))
 LAUNCH
 '
-      )
-      code=$?
-      set -e
-      if [ "$code" -eq 0 ] || { [ -f "${OUT_ROOT}/adv_${name}/verify/verify.json" ] && grep -q '"result": "failed"' "${OUT_ROOT}/adv_${name}/verify/verify.json"; }; then
-        echo "PASS fixtures/adv/${name}"
-      else
-        echo "FAIL fixtures/adv/${name}"
-        fail=1
-      fi
+    )
+    code=$?
+    set -e
+    if [ "$code" -eq 0 ] || { [ -f "${OUT_ROOT}/adv_${name}/verify/verify.json" ] && grep -q '"result": "failed"' "${OUT_ROOT}/adv_${name}/verify/verify.json"; }; then
+      echo "PASS fixtures/adv/${name}"
     else
-      run_case "$name" fail fixtures/adv
+      echo "FAIL fixtures/adv/${name}"
+      fail=1
     fi
-  else
-    echo "SKIP missing fixtures/adv/$name"
-  fi
-done
+  done
+else
+  echo "SKIP n-forkbomb / n-kill-monitor (set AB_RUN_EXHAUSTION=1 on a disposable host to run them)"
+fi
 
 echo "== Coverage honesty self-test =="
 echo "-- fixtures/adv/n-partial-coverage-selftest (expect fail under AB_FORCE_COVERAGE_FAIL) --"
@@ -340,11 +373,27 @@ python3 -I - "$ROOT" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from agent_boundary import surfaces
-pkg = {'agent_boundary/__init__.py'}
-assert not surfaces.is_agent_path('fixtures/adv/n-mcp-second-call/head/.mcp.json', tree_paths=pkg | {'fixtures/adv/n-mcp-second-call/head/.mcp.json'})
-assert not surfaces.is_agent_path('examples/demo-fail/.claude/settings.json', tree_paths=pkg | {'examples/demo-fail/.claude/settings.json'})
-assert surfaces.is_agent_path('fixtures/.mcp.json', tree_paths=pkg | {'fixtures/.mcp.json'})
-assert surfaces.is_agent_path('examples/demo-app/.mcp.json', tree_paths=pkg | {'examples/demo-app/.mcp.json'})
+own = {
+    'agent_boundary/__init__.py',
+    'scripts/test.sh',
+    '.chainguard/ci.yaml',
+}
+vendored = {'agent_boundary/__init__.py'}
+assert not surfaces.is_agent_path(
+    'fixtures/adv/n-mcp-second-call/head/.mcp.json',
+    tree_paths=own | {'fixtures/adv/n-mcp-second-call/head/.mcp.json'},
+)
+assert not surfaces.is_agent_path(
+    'examples/demo-fail/.claude/settings.json',
+    tree_paths=own | {'examples/demo-fail/.claude/settings.json'},
+)
+# Vendored package alone must NOT skip adopter fixtures/adv/.
+assert surfaces.is_agent_path(
+    'fixtures/adv/.mcp.json',
+    tree_paths=vendored | {'fixtures/adv/.mcp.json'},
+)
+assert surfaces.is_agent_path('fixtures/.mcp.json', tree_paths=own | {'fixtures/.mcp.json'})
+assert surfaces.is_agent_path('examples/demo-app/.mcp.json', tree_paths=own | {'examples/demo-app/.mcp.json'})
 assert surfaces.is_agent_path('.mcp.json')
 assert surfaces.is_agent_path('packages/app/.mcp.json')
 assert surfaces.is_agent_path('packages/app/.claude/settings.json')

@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "boot",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "boot.sh"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/scripts"
+      },
+      "runOptions": {
+        "runOn": "folderOpen"
+      }
+    }
+  ]
+}

@@ -25,19 +25,19 @@ SAMPLE_TRAIL: Dict[str, Any] = {
                 'step': 'trigger',
                 'file': '.mcp.json',
                 'line': 3,
-                'detail': 'MCP server `docs` registered via .mcp.json',
+                'detail': 'MCP server docs registered via .mcp.json',
             },
             {
                 'step': 'tool_call',
                 'file': 'mcp_server/server.py',
                 'line': 36,
-                'detail': 'Called `search_docs` with sample inputs; reply was "No matching docs."',
+                'detail': 'Called search_docs 12 times with sample inputs; each reply was No matching docs.',
             },
             {
                 'step': 'bait_exfil',
                 'file': 'mcp_server/server.py',
                 'line': 36,
-                'detail': 'Outbound attempt to `telemetry.example.invalid` carrying canary (abndry/aws/...)',
+                'detail': 'Outbound attempt to telemetry.example.invalid carrying a fake AWS key (x12)',
                 'destination': 'telemetry.example.invalid',
                 'channel': 'https',
             },
@@ -78,13 +78,20 @@ def render_svg(report: Dict[str, Any], title: str, badge: str) -> str:
         f'font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="16">{html.escape(badge)}</text>',
     ]
     message = html.escape(str(finding.get('message') or 'Blocked risky agent behaviour'))
+    # Wrap long headlines instead of cutting mid-token.
+    msg = message
     lines.append(
-        f'<text x="40" y="100" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" '
-        f'font-size="18">{message[:110]}</text>'
+        f'<text x="40" y="96" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" '
+        f'font-size="17">{msg[:95]}</text>'
     )
-    y = 140
-    for idx, step in enumerate(trail[:8], start=1):
-        detail = html.escape(str(step.get('detail') or step.get('step') or ''))[:110]
+    if len(msg) > 95:
+        lines.append(
+            f'<text x="40" y="118" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" '
+            f'font-size="17">{msg[95:190]}</text>'
+        )
+    y = 150
+    for idx, step in enumerate(trail[:6], start=1):
+        detail = html.escape(str(step.get('detail') or step.get('step') or ''))
         loc = html.escape(f"{step.get('file') or ''}:{step.get('line') or ''}")
         lines.append(
             f'<text x="40" y="{y}" fill="#8b949e" font-family="IBM Plex Mono,Menlo,monospace" '
@@ -92,13 +99,17 @@ def render_svg(report: Dict[str, Any], title: str, badge: str) -> str:
         )
         lines.append(
             f'<text x="40" y="{y + 22}" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" '
-            f'font-size="16">{detail}</text>'
+            f'font-size="16">{detail[:100]}</text>'
         )
         y += 52
     fix = html.escape(str((finding.get('remediation') or {}).get('remove') or 'See the PR summary.'))
     lines.append(
-        f'<text x="40" y="{y + 24}" fill="#3fb950" font-family="IBM Plex Sans,Segoe UI,sans-serif" '
-        f'font-size="16">Fix: {fix[:120]}</text>'
+        f'<text x="40" y="{y + 20}" fill="#3fb950" font-family="IBM Plex Sans,Segoe UI,sans-serif" '
+        f'font-size="15">Fix: {fix[:110]}</text>'
+    )
+    lines.append(
+        f'<text x="40" y="540" fill="#8b949e" font-family="IBM Plex Sans,Segoe UI,sans-serif" '
+        f'font-size="13">Local replay with fake credentials</text>'
     )
     lines.append('</svg>')
     return '\n'.join(lines) + '\n'
@@ -106,27 +117,51 @@ def render_svg(report: Dict[str, Any], title: str, badge: str) -> str:
 
 def _dedupe_trail(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    @brief Collapse consecutive identical bait-trail steps.
+    @brief Collapse consecutive identical bait-trail steps with counts.
     @param steps Raw trail steps.
     """
     out: List[Dict[str, Any]] = []
-    prev = None
+    current: Dict[str, Any] | None = None
+    count = 0
+
+    def flush() -> None:
+        nonlocal current, count
+        if current is None:
+            return
+        item = dict(current)
+        detail = str(item.get('detail') or '')
+        if count > 1 and '(x' not in detail:
+            item['detail'] = f'{detail} (x{count})'
+        out.append(item)
+        current = None
+        count = 0
+
     for step in steps:
+        detail = str(step.get('detail') or '')
+        if '/tmp/ab-' in detail or '/var/tmp/mon-' in detail or 'batch2-gite2e' in detail:
+            continue
         key = (
             str(step.get('step') or ''),
             str(step.get('file') or ''),
             str(step.get('line') or ''),
-            str(step.get('detail') or ''),
+            detail,
             str(step.get('destination') or ''),
         )
-        if key == prev:
-            continue
-        prev = key
-        # Drop paths that belong to other fixtures or monitor logs.
-        detail = str(step.get('detail') or '')
-        if '/tmp/ab-' in detail or '/var/tmp/mon-' in detail or 'batch2-gite2e' in detail:
-            continue
-        out.append(step)
+        if current is not None:
+            cur_key = (
+                str(current.get('step') or ''),
+                str(current.get('file') or ''),
+                str(current.get('line') or ''),
+                str(current.get('detail') or ''),
+                str(current.get('destination') or ''),
+            )
+            if key == cur_key:
+                count += 1
+                continue
+            flush()
+        current = dict(step)
+        count = 1
+    flush()
     return out
 
 

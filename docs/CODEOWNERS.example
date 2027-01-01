@@ -1,4 +1,17 @@
-# Example CODEOWNERS entry to protect Chainguard Checks config.
+# Example CODEOWNERS entries to protect Agent-Boundary config.
 # Chainguard reads the PR test-merge configuration, so a PR can otherwise
 # rewrite .chainguard/ci.yaml. Require review before merges that touch it.
+#
+# Copy this file to `.github/CODEOWNERS` (GitHub) and replace the owners.
+# Then enable branch protection on the default branch:
+# - Require a pull request before merging
+# - Require review from Code Owners
+# - Require status checks to pass: Chainguard Checks (presubmit)
+#
+# Organisation example:
 .chainguard/ @your-org/security-reviewers
+.agent-boundary-allow.yaml @your-org/security-reviewers
+#
+# Personal-account example (replace with your GitHub username):
+# .chainguard/ @your-github-username
+# .agent-boundary-allow.yaml @your-github-username

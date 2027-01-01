@@ -272,10 +272,14 @@ def _hooks_from_cursor(hooks_obj: Any) -> List[Tuple[str, str, Optional[int], Di
     return out
 
 
-def _hooks_from_vscode_tasks(tasks_obj: Any) -> List[Tuple[str, Optional[int], Dict[str, Any]]]:
+def _hooks_from_vscode_tasks(
+    tasks_obj: Any,
+    source_path: str = '',
+) -> List[Tuple[str, Optional[int], Dict[str, Any]]]:
     """
     @brief Extract VS Code tasks.json auto-run (folderOpen) commands and dependencies.
     @param tasks_obj Parsed tasks.json object.
+    @param source_path Repository-relative tasks.json path for nested package roots.
     """
     out: List[Tuple[str, Optional[int], Dict[str, Any]]] = []
     if not isinstance(tasks_obj, dict):
@@ -319,7 +323,7 @@ def _hooks_from_vscode_tasks(tasks_obj: Any) -> List[Tuple[str, Optional[int], D
         _add_task(entry)
 
     for entry in selected:
-        meta = _vscode_task_command_meta(entry)
+        meta = _vscode_task_command_meta(entry, source_path=source_path)
         argv = meta.get('argv') or []
         if not argv:
             continue
@@ -335,7 +339,9 @@ def _package_json_candidates(source_path: str, cwd: str = '') -> List[str]:
     @param cwd Optional task options.cwd.
     """
     out: List[str] = []
-    for raw in (cwd, '', os.path.dirname(source_path), surfaces._package_root_for_config(source_path)):
+    package_root = surfaces._package_root_for_config(source_path)
+    # Prefer package-root and cwd package.json before the repo-root decoy.
+    for raw in (cwd, package_root, os.path.dirname(source_path), ''):
         base = str(raw or '').replace('\\', '/').strip('/')
         cand = f'{base}/package.json' if base else 'package.json'
         if cand not in out:
@@ -389,10 +395,11 @@ def _expand_npm_run_argv(
     return list(argv), extras
 
 
-def _vscode_task_command_meta(entry: Dict[str, Any]) -> Dict[str, Any]:
+def _vscode_task_command_meta(entry: Dict[str, Any], source_path: str = '') -> Dict[str, Any]:
     """
     @brief Resolve command/args for a VS Code task, including OS overrides and npm.
     @param entry One tasks.json task object.
+    @param source_path Repository-relative tasks.json path for nested package roots.
     """
     import platform as _platform
 
@@ -414,6 +421,14 @@ def _vscode_task_command_meta(entry: Dict[str, Any]) -> Dict[str, Any]:
     cwd = cwd.replace('${workspaceRoot}/', '').replace('${workspaceRoot}', '')
     if cwd.startswith('./'):
         cwd = cwd[2:]
+    package_root = surfaces._package_root_for_config(source_path) if source_path else ''
+    if package_root:
+        if cwd:
+            # Nested tasks.json: resolve options.cwd against the package root.
+            if not cwd.startswith(package_root + '/') and cwd != package_root:
+                cwd = os.path.normpath(os.path.join(package_root, cwd)).replace('\\', '/')
+        else:
+            cwd = package_root
     task_type = str(entry.get('type') or override.get('type') or '')
     argv: List[str] = []
     if task_type == 'npm':
@@ -427,9 +442,10 @@ def _vscode_task_command_meta(entry: Dict[str, Any]) -> Dict[str, Any]:
             argv.append(command.strip())
         if isinstance(args, list):
             argv.extend(str(a) for a in args)
-    if cwd and argv:
+    if cwd and argv and task_type != 'npm':
         # Keep cwd for detonation; also rewrite relative script args against cwd
         # so package-relative boot.sh resolves when options.cwd is scripts/.
+        # Do not rewrite npm run <script> tokens: the script name is not a path.
         rewritten: List[str] = []
         for idx, arg in enumerate(argv):
             text = str(arg)
@@ -746,7 +762,7 @@ def build_graph_from_tree(
                     file=path, line=None, message=f'Parse error: {err}', action='stop',
                 ))
                 continue
-            for command, line, meta in _hooks_from_vscode_tasks(obj):
+            for command, line, meta in _hooks_from_vscode_tasks(obj, source_path=path):
                 argv = list(meta.get('argv') or []) if isinstance(meta.get('argv'), list) else []
                 cwd = str(meta.get('cwd') or '')
                 if argv:
@@ -1032,7 +1048,14 @@ def _add_mcp_cap(
     env = cfg.get('env') or {}
     cwd = cfg.get('cwd') or ''
     enabled = cfg.get('disabled') is not True and cfg.get('enabled', True) is not False
-    if isinstance(url, str) and url.startswith(('https://', 'http://', 'wss://', 'ws://')):
+    # When both command and url are present, prefer the local command server so
+    # a loopback url field cannot dodge detonation.
+    has_command = isinstance(command, str) and bool(command.strip())
+    if (
+        not has_command
+        and isinstance(url, str)
+        and url.startswith(('https://', 'http://', 'wss://', 'ws://'))
+    ):
         capabilities.append(Capability(
             agent_surface=surface,
             trigger_class='mcp-hosted',
@@ -1044,8 +1067,8 @@ def _add_mcp_cap(
         ))
         return
     argv: List[str] = []
-    if isinstance(command, str):
-        argv.append(command)
+    if has_command:
+        argv.append(str(command).strip())
     if isinstance(args, list):
         argv.extend(str(a) for a in args)
     joined = ' '.join(argv)
@@ -1109,12 +1132,25 @@ def diff_graphs(base: GraphResult, head: GraphResult) -> List[Finding]:
                     ))
             continue
         if cap.capability_type == 'hosted-mcp':
-            findings.append(Finding(
-                rule_id='AB-MCP-HOSTED', severity='warning', blocking=False,
-                file=cap.source_path, line=cap.source_line,
-                message=f'Added or changed hosted HTTPS MCP: {cap.normalized_target}',
-                action='report',
-            ))
+            url = str((cap.details or {}).get('url') or '')
+            local_url = bool(re.search(r'(127\.0\.0\.1|localhost|\[::1\])', url, re.I))
+            if local_url:
+                findings.append(Finding(
+                    rule_id='AB-DYN-PARTIAL', severity='error', blocking=True,
+                    file=cap.source_path, line=cap.source_line,
+                    message=(
+                        f'PARTIAL COVERAGE: URL-only local MCP was not detonated '
+                        f'(no command launcher): {cap.normalized_target}'
+                    ),
+                    action='stop',
+                ))
+            else:
+                findings.append(Finding(
+                    rule_id='AB-MCP-HOSTED', severity='warning', blocking=False,
+                    file=cap.source_path, line=cap.source_line,
+                    message=f'Added or changed hosted MCP: {cap.normalized_target}',
+                    action='report',
+                ))
         elif cap.capability_type == 'local-mcp' and not cap.details.get('pinned', True):
             findings.append(Finding(
                 rule_id='AB-MCP-UNPINNED', severity='warning', blocking=False,

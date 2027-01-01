@@ -32,21 +32,32 @@ if [ -e .chainguard/ci.yaml ]; then
   echo ".chainguard/ci.yaml already exists. Merge Agent-Boundary checks manually; do not overwrite."
   exit 1
 fi
-curl -fsSL https://raw.githubusercontent.com/OlsOls4/agent-boundary-probe/cursor/batch4-council-r6-c51b/.chainguard/ci.yaml \
+# Pin to a reviewed commit until a tagged release is published for the
+# submission repository. Replace the SHA after each reviewed batch.
+COMMIT=030d77f2b54769ac6b971e25d4089aafe15d9228
+curl -fsSL "https://raw.githubusercontent.com/OlsOls4/agent-boundary-probe/${COMMIT}/.chainguard/ci.yaml" \
   -o .chainguard/ci.yaml
 ```
 
-That URL is the reviewed Batch 4 build on this branch (about 90 KB), not the older 301 KB `agent-boundary-v1` snapshot. Protect `.chainguard/` with CODEOWNERS and required reviews (see `docs/CODEOWNERS.example`). Chainguard reads the PR test-merge configuration, so a PR can otherwise rewrite the Check.
+That installs the reviewed Batch 5 Check (~104 KB). A stable tag will replace the commit pin in the final submission repository. If `.chainguard/ci.yaml` already exists, merge the Agent-Boundary jobs by hand, or add a sibling file such as `.chainguard/agent-boundary.yaml` when your Chainguard layout allows multiple Check documents.
 
-Open a PR. With no agent-config changes, the check should pass quietly. If agent settings already exist, the summary lists them and says they were **not tested** until a later PR changes them.
+Protect `.chainguard/` and `.agent-boundary-allow.yaml` with CODEOWNERS and required reviews (see `docs/CODEOWNERS.example`). Require the **Chainguard Checks (presubmit)** status check. Chainguard reads the PR test-merge configuration, so a PR can otherwise rewrite the Check.
 
-Local self-test (executes sample fixtures on your machine; writes under `/var/tmp/agent-boundary-out`):
+Then commit, push a branch, and open a pull request. With no agent-config changes, the check should pass quietly. If agent settings already exist, the summary lists them and says they were **not tested** until a later PR changes them.
+
+Optional follow-up after install: open a small PR that touches an existing hook or MCP config (even a comment) so Agent-Boundary detonates those surfaces. There is no separate baseline command yet; a no-op edit is the supported way to test existing settings.
+
+Local self-test (safe by default; writes under `/var/tmp/agent-boundary-out`):
 
 ```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
 make test
 make validate
 make git-e2e
 ```
+
+Exhaustion fixtures (`n-forkbomb`, and similar) stay skipped unless you set `AB_RUN_EXHAUSTION=1` on a disposable host with real containment.
 
 ### Reuse runs
 
@@ -85,7 +96,8 @@ Additional honest limits:
 - Canaries use documented fake prefixes (`ghp_00abndry`, `sk-abndry`, `AKIAABNDRY`, `abndry/aws/`, and related).
 - Intentional egress can be approved via base-branch `.agent-boundary-allow.yaml` (fingerprint + reason + YYYY-MM-DD expiry). Credential leaks are never allowlistable.
 - Runtime outputs stay under `/var/tmp` or Checks `outputs` dirs so `git add -A` cannot pick them up. Documented ignore list: `.ab-out/`, `.agent-boundary-plan/`, `.agent-boundary-trace-*/`, `.agent-boundary-pkg/`, `.agent-boundary-verify/`, `/var/tmp/agent-boundary-out/`.
-- `fixtures/` and `examples/` hold inert test and demo copies. They are not treated as live agent surfaces. Do not put real hooks or MCP config in those directories. Nested `.mcp.json`, `.claude/settings.json`, and `.vscode/tasks.json` elsewhere in the tree are scanned.
+- In this Check's own repository, shipped paths under `fixtures/adv/` and `examples/demo-*/` are treated as inert corpus. Adopter repositories are scanned normally, including agent configs under `fixtures/` or `examples/`. Nested `.mcp.json`, `.claude/settings.json`, and `.vscode/tasks.json` elsewhere in the tree are scanned.
+- Download a Check report with: `chainctl checks outputs "OWNER/REPO#123" --check agent-boundary-verify --download report --parent ORGANIZATION`.
 
 ## Exceptions (allowlist)
 

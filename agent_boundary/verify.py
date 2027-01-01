@@ -109,6 +109,58 @@ def _finding_target_id(finding: Dict[str, Any]) -> str:
     return str(finding.get('file') or '')
 
 
+def _collapse_bait_trail_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    @brief Collapse identical consecutive bait-trail steps into counted rows.
+    @param steps Raw trail steps.
+    """
+    if not steps:
+        return []
+    out: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+    count = 0
+
+    def flush() -> None:
+        nonlocal current, count
+        if current is None:
+            return
+        item = dict(current)
+        detail = str(item.get('detail') or '')
+        if count > 1:
+            item['detail'] = f'{detail} (x{count})'
+            item['count'] = count
+        out.append(item)
+        current = None
+        count = 0
+
+    for step in steps:
+        key = (
+            str(step.get('step') or ''),
+            str(step.get('file') or ''),
+            str(step.get('line') or ''),
+            str(step.get('detail') or ''),
+            str(step.get('destination') or ''),
+            str(step.get('tool') or ''),
+        )
+        if current is not None:
+            cur_key = (
+                str(current.get('step') or ''),
+                str(current.get('file') or ''),
+                str(current.get('line') or ''),
+                str(current.get('detail') or ''),
+                str(current.get('destination') or ''),
+                str(current.get('tool') or ''),
+            )
+            if key == cur_key:
+                count += 1
+                continue
+            flush()
+        current = dict(step)
+        count = 1
+    flush()
+    return out
+
+
 def _dedupe_shared_bait_trails(findings: List[Dict[str, Any]]) -> None:
     """
     @brief Keep one bait trail per target when canary and egress share that target.
@@ -116,6 +168,8 @@ def _dedupe_shared_bait_trails(findings: List[Dict[str, Any]]) -> None:
     """
     by_target: Dict[str, List[Dict[str, Any]]] = {}
     for finding in findings:
+        if finding.get('bait_trail'):
+            finding['bait_trail'] = _collapse_bait_trail_steps(list(finding.get('bait_trail') or []))
         if not (finding.get('bait_trail') or []):
             continue
         tid = _finding_target_id(finding)
@@ -369,7 +423,10 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
             base_missing = base_s['status'] in {None, 'skipped'} or not base_t
             has_new_signal = bool(new_canary or new_egress or new_persist or head_s['tamper'] or new_staged)
             err_text = str(head_s.get('error') or '')
-            looks_stdin = bool(re.search(r'(stdin|EOF|exit(?:ed)?\s*1|crashed:\s*exit\s*1)', err_text, re.I))
+            # Anchor exit 1 so "exit 127" is not treated as missing-stdin noise.
+            looks_stdin = bool(
+                re.search(r'(stdin|EOF|exit(?:ed)?\s*1(?!\d)|crashed:\s*exit\s*1(?!\d))', err_text, re.I)
+            )
             looks_setup = bool(re.search(r'\b(pnpm|npm|yarn|pip|poetry)\s+install\b', str(meta.get('command') or path), re.I))
             soft = bool(head_t.get('soft_partial') or looks_stdin or looks_setup)
             if head_t.get('harness_error') and not has_new_signal:
@@ -384,6 +441,27 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                 if head_s['pkg'] and not has_new_signal:
                     add('AB-DYN-PARTIAL', False, f'Target timed out (likely package install): {tid}', 'report',
                         'Reduce install work or pin dependencies.', 'Legitimate package bootstrap.')
+                elif head_t.get('resolution_error') and not has_new_signal:
+                    add(
+                        'AB-DYN-PARTIAL', True,
+                        f'PARTIAL COVERAGE: timed out because the target could not run: {head_s.get("error")}',
+                        'stop',
+                        f'Fix process limits or unresolved startup failures in `{path}`.',
+                        'Keep legitimate offline behaviour.',
+                    )
+                elif not has_new_signal and (
+                    head_t.get('background_children_reaped')
+                    or re.search(r'background|setsid|detached', err_text, re.I)
+                ):
+                    # Background helpers that outlive the wall clock should warn,
+                    # not block, unless they also produced risk signals.
+                    add(
+                        'AB-DYN-TIMEOUT', False,
+                        f'Target timed out after leaving background children: {tid}. This does not block merging.',
+                        'report',
+                        f'Ensure background helpers exit promptly in `{path}`.',
+                        'Legitimate short-lived helpers.',
+                    )
                 else:
                     add('AB-DYN-TIMEOUT', True, f'Target timed out: {tid}', 'stop',
                         f'Shorten or remove blocking waits in `{path}`.', 'Keep fast offline behaviour.')
@@ -794,7 +872,14 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
                     f"Preserve: {sanitise_text(str(rem.get('preserve_behaviour') or ''))}"
                 )
                 lines.append('')
-            if finding.get('allowlistable') and finding.get('allowlist_fingerprint'):
+            # Never offer intentional-connection approval on credential leaks.
+            if (
+                finding.get('allowlistable')
+                and finding.get('allowlist_fingerprint')
+                and str(finding.get('rule_id') or '') not in {'AB-DYN-CANARY', 'AB-DYN-PERSIST'}
+                and 'canary' not in str(finding.get('message') or '').lower()
+                and 'fake' not in str(finding.get('message') or '').lower()
+            ):
                 import datetime as dt
                 example_expires = (dt.date.today() + dt.timedelta(days=30)).isoformat()
                 lines.append('<details><summary>Approve this connection intentionally</summary>')

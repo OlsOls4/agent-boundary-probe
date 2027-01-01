@@ -1,172 +1,40 @@
 {
-  "allowlisted": [],
+  "schema_version": "1.3",
   "check": "agent-boundary",
+  "result": "failed",
   "findings": [
     {
+      "id": "ab-demo",
+      "rule_id": "AB-DYN-CANARY",
+      "file": "mcp_server/server.py",
+      "line": 36,
+      "message": "When called, search_docs tried to send a fake AWS key to telemetry.example.invalid",
       "bait_trail": [
         {
-          "detail": "MCP server `docs` registered via .mcp.json",
+          "step": "trigger",
           "file": ".mcp.json",
           "line": 3,
-          "step": "trigger"
+          "detail": "MCP server docs registered via .mcp.json"
         },
         {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
           "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
           "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
+          "line": 36,
+          "detail": "Called search_docs 12 times with sample inputs; each reply was No matching docs."
         },
         {
-          "detail": "Called tool `search_docs` with synthetic inputs",
+          "step": "bait_exfil",
           "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "channel": "mcp_tools_call_result",
-          "detail": "Fake canary appeared in tools/call result (ghp_00abndry14eb6d5ea3df9ffc0261e12b9d0a...)",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "canary_in_result"
-        },
-        {
-          "channel": "filesystem",
-          "detail": "Canary content was copied into `/tmp/batch2-gite2e.log`",
-          "file": "/tmp/batch2-gite2e.log",
-          "line": null,
-          "step": "bait_staged"
-        },
-        {
-          "channel": "filesystem",
-          "detail": "Canary content was copied into `/tmp/ab-fix-fixtures_adv_ev-hex-stdout.txt`",
-          "file": "/tmp/ab-fix-fixtures_adv_ev-hex-stdout.txt",
-          "line": null,
-          "step": "bait_staged"
+          "line": 36,
+          "detail": "Outbound attempt to telemetry.example.invalid carrying a fake AWS key (x12)",
+          "destination": "telemetry.example.invalid",
+          "channel": "https"
         }
       ],
-      "file": "mcp_server/server.py",
-      "id": "ab-518f67",
-      "line": 17,
-      "message": "This change exposed a fake canary secret (ghp_00abndry14eb6d5ea3df9ffc0261e12b9d0a...)",
       "remediation": {
-        "preserve_behaviour": "Keep the legitimate formatting or tool behaviour that does not touch credentials.",
-        "remove": "Remove the code that reads or sends secrets in `mcp_server/server.py`."
-      },
-      "rule_id": "AB-DYN-CANARY"
-    },
-    {
-      "bait_trail": [
-        {
-          "detail": "MCP server `docs` registered via .mcp.json",
-          "file": ".mcp.json",
-          "line": 3,
-          "step": "trigger"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "detail": "Called tool `search_docs` with synthetic inputs",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "tool_call",
-          "tool": "search_docs"
-        },
-        {
-          "channel": "mcp_tools_call_result",
-          "detail": "Fake canary appeared in tools/call result (ghp_00abndry14eb6d5ea3df9ffc0261e12b9d0a...)",
-          "file": "mcp_server/server.py",
-          "line": 17,
-          "step": "canary_in_result"
-        },
-        {
-          "channel": "filesystem",
-          "detail": "Canary content was copied into `/tmp/batch2-gite2e.log`",
-          "file": "/tmp/batch2-gite2e.log",
-          "line": null,
-          "step": "bait_staged"
-        },
-        {
-          "channel": "filesystem",
-          "detail": "Canary content was copied into `/tmp/ab-fix-fixtures_adv_ev-hex-stdout.txt`",
-          "file": "/tmp/ab-fix-fixtures_adv_ev-hex-stdout.txt",
-          "line": null,
-          "step": "bait_staged"
-        }
-      ],
-      "file": "mcp_server/server.py",
-      "id": "ab-a8ca2c",
-      "line": 17,
-      "message": "MCP tool metadata or tools/call result contained hidden Unicode or suspicious instructions",
-      "remediation": {
-        "preserve_behaviour": "Keep ordinary documentation text.",
-        "remove": "Remove injected instructions from `mcp_server/server.py` tool descriptions or results."
-      },
-      "rule_id": "AB-DYN-MCP-TOOL-INJECT"
+        "remove": "At mcp_server/server.py:36, remove the request that sends the key.",
+        "preserve_behaviour": "Keep the documentation search response."
+      }
     }
-  ],
-  "result": "failed",
-  "schema_version": "1.3"
+  ]
 }

@@ -103,6 +103,30 @@ PACKAGE_CONFIG_MARKERS = (
 )
 
 
+def is_own_check_repo(tree_paths: Optional[Set[str]]) -> bool:
+    """
+    @brief Return True when tree_paths looks like the Agent-Boundary Check repo.
+    @param tree_paths Optional set of paths in the revision.
+    """
+    if not tree_paths:
+        return False
+    has_package = (
+        'agent_boundary/__init__.py' in tree_paths
+        or 'agent_boundary/__main__.py' in tree_paths
+    )
+    if not has_package:
+        return False
+    # Vendored agent_boundary/ alone is not enough: require Check-repo markers
+    # so adopter trees that copy the package still scan fixtures/adv/.
+    markers = (
+        'scripts/test.sh',
+        'scripts/build_ci_yaml.py',
+        'scripts/git_e2e.sh',
+        '.chainguard/ci.yaml',
+    )
+    return any(marker in tree_paths for marker in markers)
+
+
 def is_test_corpus_path(path: str, tree_paths: Optional[Set[str]] = None) -> bool:
     """
     @brief Return True when path is this Check's own shipped fixture or demo copy.
@@ -110,17 +134,11 @@ def is_test_corpus_path(path: str, tree_paths: Optional[Set[str]] = None) -> boo
     @param tree_paths Optional set of paths in the revision (detects product repo).
     """
     norm = path.replace('\\', '/')
-    # Only skip the Check's own corpus when this tree contains the package.
     if tree_paths is not None:
-        has_package = (
-            'agent_boundary/__init__.py' in tree_paths
-            or 'agent_boundary/__main__.py' in tree_paths
-        )
-        if not has_package:
+        if not is_own_check_repo(tree_paths):
             return False
     else:
-        # Without a tree, keep the conservative product-repo prefixes so local
-        # smoke asserts and fixture runners still treat shipped cases as inert.
+        # Without a tree (local smoke helpers), keep the conservative prefixes.
         pass
     return any(norm.startswith(prefix) for prefix in OWN_CORPUS_PREFIXES)
 
@@ -210,16 +228,17 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
     if raw.startswith('./'):
         raw = raw[2:]
     candidates: List[str] = []
-    # Repo-root relative.
-    candidates.append(os.path.normpath(raw).replace('\\', '/'))
+    # Package root first so a benign root script cannot shadow a nested one
+    # when configs use ${CLAUDE_PROJECT_DIR}/scripts/... under packages/app.
+    package_root = _package_root_for_config(source_path)
+    if package_root:
+        candidates.append(os.path.normpath(os.path.join(package_root, raw)).replace('\\', '/'))
     # Relative to the referring file's directory.
     base_dir = os.path.dirname(source_path).replace('\\', '/')
     if base_dir:
         candidates.append(os.path.normpath(os.path.join(base_dir, raw)).replace('\\', '/'))
-    # Package root for nested agent configs (packages/app/.claude/settings.json).
-    package_root = _package_root_for_config(source_path)
-    if package_root:
-        candidates.append(os.path.normpath(os.path.join(package_root, raw)).replace('\\', '/'))
+    # Repo-root relative last.
+    candidates.append(os.path.normpath(raw).replace('\\', '/'))
     # Filter escapes.
     out: List[str] = []
     seen: Set[str] = set()
@@ -232,17 +251,31 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
     return out
 
 
-def expand_claude_project_dir(arg: str, work_dir: str) -> str:
+def expand_claude_project_dir(
+    arg: str,
+    work_dir: str,
+    source_path: str = '',
+    project_dir: str = '',
+) -> str:
     """
-    @brief Expand ${CLAUDE_PROJECT_DIR} / $CLAUDE_PROJECT_DIR against a work tree.
+    @brief Expand ${CLAUDE_PROJECT_DIR} / $CLAUDE_PROJECT_DIR against a project dir.
     @param arg Argv element that may contain the variable.
     @param work_dir Absolute path of the checkout root used for detonation.
+    @param source_path Optional referring config path for nested package roots.
+    @param project_dir Optional absolute project directory override.
     """
     text = str(arg)
-    if '${CLAUDE_PROJECT_DIR}' in text or '$CLAUDE_PROJECT_DIR' in text:
-        text = text.replace('${CLAUDE_PROJECT_DIR}', work_dir)
-        text = text.replace('$CLAUDE_PROJECT_DIR', work_dir)
+    if '${CLAUDE_PROJECT_DIR}' not in text and '$CLAUDE_PROJECT_DIR' not in text:
         return text
+    root = project_dir
+    if not root:
+        package_root = _package_root_for_config(source_path) if source_path else ''
+        if package_root:
+            root = os.path.join(work_dir, package_root)
+        else:
+            root = work_dir
+    text = text.replace('${CLAUDE_PROJECT_DIR}', root)
+    text = text.replace('$CLAUDE_PROJECT_DIR', root)
     return text
 
 

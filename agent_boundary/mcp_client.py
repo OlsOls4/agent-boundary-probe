@@ -340,7 +340,7 @@ def mcp_probe(
             send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
             cursor = None
             pages = 0
-            while pages < 10 and time.monotonic() < deadline:
+            while pages < 20 and time.monotonic() < deadline:
                 params: Dict[str, Any] = {}
                 if cursor:
                     params['cursor'] = cursor
@@ -466,7 +466,7 @@ def mcp_probe(
             if want_resources and time.monotonic() < deadline:
                 cursor = None
                 pages = 0
-                while pages < 10 and time.monotonic() < deadline:
+                while pages < 20 and time.monotonic() < deadline:
                     params: Dict[str, Any] = {}
                     if cursor:
                         params['cursor'] = cursor
@@ -485,6 +485,11 @@ def mcp_probe(
                     pages += 1
                     if not cursor:
                         break
+                if cursor:
+                    resources['truncated'] = True
+                    resources['truncation_note'] = (
+                        f'Resources listing stopped after {pages} pages with nextCursor remaining'
+                    )
                 # Resource templates (URI templates).
                 send({'jsonrpc': '2.0', 'id': req_id, 'method': 'resources/templates/list', 'params': {}})
                 saved_deadline = deadline
@@ -542,7 +547,7 @@ def mcp_probe(
             if want_prompts and time.monotonic() < deadline:
                 cursor = None
                 pages = 0
-                while pages < 10 and time.monotonic() < deadline:
+                while pages < 20 and time.monotonic() < deadline:
                     params = {}
                     if cursor:
                         params['cursor'] = cursor
@@ -561,6 +566,11 @@ def mcp_probe(
                     pages += 1
                     if not cursor:
                         break
+                if cursor:
+                    prompts['truncated'] = True
+                    prompts['truncation_note'] = (
+                        f'Prompts listing stopped after {pages} pages with nextCursor remaining'
+                    )
                 for item in prompts['list'][:20]:
                     if time.monotonic() >= deadline:
                         break

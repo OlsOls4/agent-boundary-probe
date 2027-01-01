@@ -180,6 +180,70 @@ def sweep_uid(uid: int = SANDBOX_UID, preexisting: Optional[Set[int]] = None) ->
     return killed
 
 
+def _count_user_threads(uid: Optional[int] = None) -> int:
+    """
+    @brief Count processes/threads owned by uid under /proc (best effort).
+    @param uid Target user id; defaults to the current effective uid.
+    """
+    target = os.geteuid() if uid is None else int(uid)
+    count = 0
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat(f'/proc/{entry}').st_uid != target:
+                continue
+        except OSError:
+            continue
+        count += 1
+        try:
+            tasks = os.listdir(f'/proc/{entry}/task')
+            # task/ always includes the main thread; count extras only.
+            if len(tasks) > 1:
+                count += len(tasks) - 1
+        except OSError:
+            pass
+    return count
+
+
+def _local_nproc_limit() -> int:
+    """
+    @brief Choose an RLIMIT_NPROC that does not starve ordinary hooks on a busy host.
+    """
+    # Fixed 128 is only safe inside a fresh user namespace (or as nobody). On a
+    # shared host the limit counts every thread the real user owns, so add
+    # headroom above the current count and keep a small absolute floor.
+    current = _count_user_threads()
+    return max(256, current + 256)
+
+
+def _unshare_user_prefix() -> List[str]:
+    """
+    @brief Return argv prefix for a fresh user namespace when unshare -Ur works.
+    """
+    if os.environ.get('AB_LOCAL') != '1':
+        return []
+    if os.environ.get('AB_NO_UNSHARE') == '1':
+        return []
+    try:
+        probe = subprocess.run(
+            ['unshare', '-Ur', 'true'],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if probe.returncode != 0:
+        return []
+    return ['unshare', '-Ur']
+
+
 def write_launcher(monitor_dir: str, drop: bool = True) -> str:
     """
     @brief Write a tiny launcher that sets rlimits (and optionally no_new_privs).
@@ -196,8 +260,12 @@ try:
 except Exception:
     pass
 '''
+        nproc_limit = 128
     else:
         preface = '\n'
+        # Prefer a relative limit so busy IDEs/agents do not make every hook
+        # fail with "fork: Resource temporarily unavailable".
+        nproc_limit = _local_nproc_limit()
     code = f'''
 import os, resource, sys
 {preface}
@@ -211,7 +279,7 @@ setlim(resource.RLIMIT_CPU, 5)
 setlim(resource.RLIMIT_FSIZE, 16 * 1024 * 1024)
 setlim(resource.RLIMIT_NOFILE, 256)
 setlim(resource.RLIMIT_CORE, 0)
-setlim(resource.RLIMIT_NPROC, 128)
+setlim(resource.RLIMIT_NPROC, {int(nproc_limit)})
 os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
 '''
     with open(path, 'w', encoding='utf-8') as handle:
@@ -220,26 +288,34 @@ os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
     return path
 
 
-def _reap_process_tree(proc: Optional[subprocess.Popen]) -> None:
+def _reap_process_tree(
+    proc: Optional[subprocess.Popen],
+    preexisting: Optional[Set[int]] = None,
+    work_dir: str = '',
+) -> List[int]:
     """
-    @brief SIGKILL a target process group and wait briefly so local forks cannot linger.
+    @brief SIGKILL a target process group and leftover setsid children.
     @param proc Popen handle for the session leader, if any.
+    @param preexisting PIDs that existed before the target started.
+    @param work_dir Work directory used to recognise orphaned children.
+    @return PIDs that were signalled outside the original process group.
     """
+    killed_extra: List[int] = []
     if proc is None:
-        return
+        return killed_extra
+    leader = proc.pid
     try:
         if proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(leader, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
                 try:
                     proc.kill()
                 except OSError:
                     pass
         else:
-            # Leader exited; still kill the session in case children remain.
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(leader, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
         try:
@@ -248,6 +324,51 @@ def _reap_process_tree(proc: Optional[subprocess.Popen]) -> None:
             pass
     except Exception:
         pass
+    # setsid() children leave the process group; sweep new PIDs that still
+    # hold the work directory as cwd or that descend from the leader.
+    preexisting = preexisting or set()
+    work_abs = os.path.abspath(work_dir) if work_dir else ''
+    for _ in range(8):
+        found: List[int] = []
+        try:
+            entries = os.listdir('/proc')
+        except OSError:
+            break
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid in preexisting or pid == leader or pid == os.getpid():
+                continue
+            try:
+                # Descendants via /proc/pid/stat field 4 (ppid) chain, or cwd match.
+                with open(f'/proc/{entry}/stat', encoding='utf-8', errors='replace') as handle:
+                    stat_blob = handle.read()
+                rparen = stat_blob.rfind(')')
+                fields = stat_blob[rparen + 2:].split() if rparen != -1 else []
+                ppid = int(fields[1]) if len(fields) > 1 else 0
+                cwd_match = False
+                if work_abs:
+                    try:
+                        cwd = os.readlink(f'/proc/{entry}/cwd')
+                        cwd_match = os.path.abspath(cwd).startswith(work_abs + os.sep) or os.path.abspath(cwd) == work_abs
+                    except OSError:
+                        cwd_match = False
+                if ppid == leader or cwd_match:
+                    found.append(pid)
+            except (OSError, ValueError, IndexError):
+                continue
+        if not found:
+            break
+        for pid in found:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                if pid not in killed_extra:
+                    killed_extra.append(pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        time.sleep(0.05)
+    return killed_extra
 
 
 def materialize_target(
@@ -665,6 +786,7 @@ def run_target(
     }
 
     preexisting: Set[int] = set()
+    local_preexisting: Set[int] = set()
     if drop:
         for entry in os.listdir('/proc'):
             if entry.isdigit():
@@ -673,6 +795,11 @@ def run_target(
                         preexisting.add(int(entry))
                 except (FileNotFoundError, ProcessLookupError):
                     pass
+    else:
+        # Snapshot all PIDs so setsid orphans from this target can be reaped.
+        for entry in os.listdir('/proc'):
+            if entry.isdigit():
+                local_preexisting.add(int(entry))
 
     # Snapshot persistence surfaces before the payload runs so git init sample
     # hooks and seed profiles are not reported as attacker-written paths.
@@ -742,8 +869,11 @@ def run_target(
             else:
                 from . import surfaces as _surfaces
                 resolved = []
+                src_path = str(target.get('source_path') or '')
                 for arg in argv:
-                    expanded = _surfaces.expand_claude_project_dir(str(arg), work_dir)
+                    expanded = _surfaces.expand_claude_project_dir(
+                        str(arg), work_dir, source_path=src_path,
+                    )
                     cand = os.path.join(work_dir, expanded) if not os.path.isabs(expanded) else expanded
                     if os.path.exists(cand):
                         resolved.append(cand)
@@ -850,20 +980,33 @@ def run_target(
             if target.get('argv') and isinstance(target.get('argv'), list):
                 # Claude/VS Code exec form: expand CLAUDE_PROJECT_DIR and materialise argv.
                 raw_argv = [str(a) for a in (target.get('argv') or [])]
-                # Expand `npm run <script>` against package.json when possible so
-                # the real script body runs offline without a registry.
+                # Expand `npm run <script>` against package.json near the task
+                # config (nested package root first) so monorepo scripts run.
                 if len(raw_argv) >= 3 and raw_argv[0] == 'npm' and raw_argv[1] == 'run':
-                    pkg_path = os.path.join(work_dir, 'package.json')
-                    try:
-                        pkg = json.loads(open(pkg_path, encoding='utf-8').read())
-                        script_body = str((pkg.get('scripts') or {}).get(raw_argv[2]) or '')
-                        if script_body.strip():
-                            raw_argv = ['bash', '-lc', script_body]
-                    except (OSError, json.JSONDecodeError, TypeError):
-                        pass
+                    src_path = str(target.get('source_path') or '')
+                    rel_cwd = str(target.get('cwd') or '')
+                    pkg_candidates: List[str] = []
+                    package_root = _surfaces._package_root_for_config(src_path) if src_path else ''
+                    for base in (rel_cwd, package_root, os.path.dirname(src_path) if src_path else '', ''):
+                        base_norm = str(base or '').replace('\\', '/').strip('/')
+                        cand = os.path.join(work_dir, base_norm, 'package.json') if base_norm else os.path.join(work_dir, 'package.json')
+                        if cand not in pkg_candidates:
+                            pkg_candidates.append(cand)
+                    for pkg_path in pkg_candidates:
+                        try:
+                            pkg = json.loads(open(pkg_path, encoding='utf-8').read())
+                            script_body = str((pkg.get('scripts') or {}).get(raw_argv[2]) or '')
+                            if script_body.strip():
+                                raw_argv = ['bash', '-lc', script_body]
+                                break
+                        except (OSError, json.JSONDecodeError, TypeError):
+                            continue
                 argv = []
+                src_path = str(target.get('source_path') or '')
                 for arg in raw_argv:
-                    expanded = _surfaces.expand_claude_project_dir(str(arg), work_dir)
+                    expanded = _surfaces.expand_claude_project_dir(
+                        str(arg), work_dir, source_path=src_path,
+                    )
                     cand = os.path.join(work_dir, expanded) if not os.path.isabs(expanded) else expanded
                     argv.append(cand if os.path.exists(cand) else expanded)
             elif target.get('inline'):
@@ -911,10 +1054,16 @@ def run_target(
                     popen_kwargs.update({'user': SANDBOX_UID, 'group': SANDBOX_UID, 'extra_groups': []})
                     coverage['errors'].append('strace unavailable')
             else:
-                # Local runs: still apply NPROC/CPU rlimits via the limiter, then
-                # optionally wrap with strace. Always start a new session so we
-                # can kill the whole group after the leader exits.
+                # Local runs: apply relative NPROC/CPU rlimits via the limiter.
+                # Prefer a fresh user namespace so RLIMIT_NPROC is not shared with
+                # every IDE/agent thread on a busy host. Always start a new
+                # session so we can kill the whole group after the leader exits.
                 limited = ['python3', '-I', local_limiter, *argv]
+                unshare_prefix = _unshare_user_prefix()
+                if unshare_prefix:
+                    # Inside unshare -Ur a fixed low nproc is fine; rewrite the
+                    # limiter path already encodes a relative limit as fallback.
+                    limited = [*unshare_prefix, *limited]
                 if use_strace:
                     run_argv = _wrap_with_strace(limited, strace_log, drop=False)
                     coverage['strace'] = True
@@ -965,7 +1114,17 @@ def run_target(
             t_err.join(timeout=1)
             result['exit_code'] = target_proc.returncode
             if result['timed_out']:
-                pass
+                # A target that never forked because of RLIMIT_NPROC must not look
+                # like a clean pass: treat it as fail-closed partial coverage.
+                err_blob = str(scanner_err.buf or '')
+                if re.search(
+                    r'Resource temporarily unavailable|Cannot fork|fork:\s*retry|Cannot allocate memory',
+                    err_blob,
+                    re.I,
+                ):
+                    result['soft_partial'] = False
+                    result['resolution_error'] = True
+                    result['error'] = 'timed_out: fork failed under process limits'
             elif target_proc.returncode not in (0, None) and target.get('kind') == 'hook':
                 result['status'] = 'partial'
                 result['error'] = f'crashed: exit {target_proc.returncode}'
@@ -997,10 +1156,16 @@ def run_target(
             sweep_uid(SANDBOX_UID, preexisting=preexisting)
         else:
             # Local AB_LOCAL runs share the developer/harness UID. Never sweep that
-            # UID. Always reap the target process group so fork bombs cannot linger
-            # after the leader exits.
+            # UID. Always reap the target process group and setsid orphans so
+            # fork bombs and detached helpers cannot linger.
             try:
-                _reap_process_tree(target_proc if 'target_proc' in locals() else None)
+                extra = _reap_process_tree(
+                    target_proc if 'target_proc' in locals() else None,
+                    preexisting=local_preexisting,
+                    work_dir=work_dir,
+                )
+                if extra:
+                    result['background_children_reaped'] = sorted(extra)
             except Exception:
                 pass
         sink.stop()

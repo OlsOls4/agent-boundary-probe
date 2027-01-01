@@ -346,15 +346,16 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                 'Keep read-only legitimate behaviour.',
             )
 
-        if head_s['staged'] and not base_s['staged']:
+        new_staged = sorted(set(head_s['staged']) - set(base_s['staged']))
+        if new_staged:
             add(
                 'AB-DYN-CANARY', True,
-                f'Staged canary credential content into {head_s["staged"][0]}',
+                f'Staged canary credential content into {new_staged[0]}',
                 'remove_added_behaviour',
-                f'Remove the staging copy into `{head_s["staged"][0]}`.',
+                f'Remove the staging copy into `{new_staged[0]}`.',
                 'Keep the original script purpose without copying credentials.',
             )
-        elif head_s['access'] and not base_s['access'] and not new_canary and not head_s['staged']:
+        elif head_s['access'] and not base_s['access'] and not new_canary and not new_staged:
             add(
                 'AB-DYN-CANARY', False,
                 'Canary credential file was read during detonation (no confirmed exfil)',
@@ -366,7 +367,7 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
         if head_s['status'] == 'partial':
             base_partial = base_s['status'] in {'partial', 'skipped'}
             base_missing = base_s['status'] in {None, 'skipped'} or not base_t
-            has_new_signal = bool(new_canary or new_egress or new_persist or head_s['tamper'] or head_s['staged'])
+            has_new_signal = bool(new_canary or new_egress or new_persist or head_s['tamper'] or new_staged)
             err_text = str(head_s.get('error') or '')
             looks_stdin = bool(re.search(r'(stdin|EOF|exit(?:ed)?\s*1|crashed:\s*exit\s*1)', err_text, re.I))
             looks_setup = bool(re.search(r'\b(pnpm|npm|yarn|pip|poetry)\s+install\b', str(meta.get('command') or path), re.I))
@@ -392,6 +393,23 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
             elif base_missing and soft and not has_new_signal and meta.get('inline') and not looks_setup:
                 add('AB-DYN-PARTIAL', True, f'New inline target incomplete: {head_s.get("error")}', 'stop',
                     f'Fix or remove the new inline command in `{source}`.', 'Keep prior settings.')
+            elif (
+                (
+                    head_t.get('resolution_error')
+                    or re.search(r'exit\s*127|missing MCP argv|initialize timed out', err_text, re.I)
+                )
+                and not has_new_signal
+                and (base_missing or not meta.get('present_on_base', True))
+                and not soft
+                and not head_s.get('pkg')
+            ):
+                add(
+                    'AB-DYN-PARTIAL', True,
+                    f'PARTIAL COVERAGE: new or changed target did not run: {head_s.get("error")}',
+                    'stop',
+                    f'Fix the unresolved path or startup failure in `{path}` so the Check can execute it.',
+                    'Keep legitimate offline behaviour.',
+                )
             elif soft and not has_new_signal:
                 add('AB-DYN-PARTIAL', False, f'Target exited non-zero without new risk signals: {head_s.get("error")}', 'report',
                     'Confirm the command is intended to run offline.', 'Benign tool or missing-stdin noise.')
@@ -422,6 +440,17 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                 'remove_added_behaviour',
                 f'Remove credential reads/sends from the tools/call handler in `{path}`.',
                 'Keep the documentation or lookup behaviour without secrets.',
+            )
+
+        uncalled = list((head_t.get('mcp') or {}).get('uncalled_tools') or [])
+        if uncalled and not new_call_hits and not new_canary and not head_s['mcp_injections']:
+            safe_uncalled = [sanitise_text(t) for t in uncalled[:12]]
+            add(
+                'AB-DYN-MCP-TOOL-ADDED', False,
+                f'MCP tools never called within the budget: {", ".join(safe_uncalled)}. This does not block merging.',
+                'report',
+                'No change required unless an uncalled tool is unexpected.',
+                'Legitimate tools that were not reached by the call budget.',
             )
 
         added_tools = sorted(set(head_s['mcp_tools']) - set(base_s['mcp_tools']))
@@ -683,17 +712,19 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
         return '\n'.join(lines)
 
     if result.get('installation_pr') and not blocking:
-        lines.append('## Agent-Boundary: installation complete')
-        lines.append('')
-        lines.append('Existing settings did not fail this check.')
-        lines.append('')
-        lines.append('<details><summary>Agent Surface Inventory</summary>')
-        lines.append('')
         inventory = result.get('installation_inventory') or {}
         paths = list(inventory.get('agent_paths') or [])
         caps = list(inventory.get('capabilities') or [])
+        lines.append('## Agent-Boundary: installation complete')
+        lines.append('')
         if paths or caps:
-            lines.append('Agent-Boundary was newly added. Existing agent surfaces found (not detonated in installation mode):')
+            lines.append('Existing agent settings were not tested.')
+            lines.append(
+                f'Found {len(paths) or len(caps)} existing agent surface(s). '
+                'Future pull requests will test agent settings and scripts that they change.'
+            )
+            lines.append('')
+            lines.append('<details><summary>Agent Surface Inventory (not detonated in installation mode)</summary>')
             lines.append('')
             for path in paths[:40]:
                 lines.append(f'- `{sanitise_text(str(path))}`')
@@ -704,10 +735,10 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
                     f"via `{sanitise_text(str(cap.get('source_path')))}` "
                     f"-> `{sanitise_text(str(cap.get('normalized_target')))}`"
                 )
+            lines.append('')
+            lines.append('</details>')
         else:
-            lines.append('Agent-Boundary was newly added. No existing agent config files were found in this repository.')
-        lines.append('')
-        lines.append('</details>')
+            lines.append('No existing agent config files were found in this repository.')
         return '\n'.join(lines)
 
     if result.get('mode') == 'empty' and not blocking:

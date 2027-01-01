@@ -69,7 +69,8 @@ def relevant_paths(tree: Dict[str, Tuple[str, str]]) -> List[str]:
     @brief Return sorted agent-relevant paths in a tree.
     @param tree Path map.
     """
-    return sorted(p for p in tree if surfaces.is_agent_path(p))
+    tree_paths = set(tree)
+    return sorted(p for p in tree if surfaces.is_agent_path(p, tree_paths=tree_paths))
 
 
 def _wanted_blob_shas(tree: Dict[str, Tuple[str, str]]) -> Set[str]:
@@ -84,7 +85,7 @@ def _wanted_blob_shas(tree: Dict[str, Tuple[str, str]]) -> Set[str]:
         if str(mode).startswith('120'):
             wanted.add(sha)
             continue
-        if surfaces.is_agent_path(path):
+        if surfaces.is_agent_path(path, tree_paths=set(tree)):
             wanted.add(sha)
             continue
         # Always fetch likely executable / config material referenced by MCP or hooks.
@@ -158,9 +159,10 @@ def build_plan(
         for p in head_tree
         if p not in base_tree
     )
+    combined_paths = set(base_tree) | set(head_tree)
     agent_file_changes = any(
-        surfaces.is_agent_path(p)
-        for p in set(base_tree) | set(head_tree)
+        surfaces.is_agent_path(p, tree_paths=combined_paths)
+        for p in combined_paths
         if (p in head_tree and p not in base_tree)
         or (p in base_tree and p not in head_tree)
         or (p in base_tree and p in head_tree and base_tree[p] != head_tree[p])
@@ -212,8 +214,8 @@ def build_plan(
         ))
 
     inventory_paths = sorted({
-        p for p in set(base_tree) | set(head_tree)
-        if surfaces.is_agent_path(p)
+        p for p in combined_paths
+        if surfaces.is_agent_path(p, tree_paths=combined_paths)
     })
     inventory_caps = []
     for cap in list(base_graph.capabilities) + list(head_graph.capabilities):

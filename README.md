@@ -32,13 +32,13 @@ if [ -e .chainguard/ci.yaml ]; then
   echo ".chainguard/ci.yaml already exists. Merge Agent-Boundary checks manually; do not overwrite."
   exit 1
 fi
-curl -fsSL https://raw.githubusercontent.com/OlsOls4/agent-boundary-probe/agent-boundary-v1/.chainguard/ci.yaml \
+curl -fsSL https://raw.githubusercontent.com/OlsOls4/agent-boundary-probe/cursor/batch4-council-r6-c51b/.chainguard/ci.yaml \
   -o .chainguard/ci.yaml
 ```
 
-Protect `.chainguard/` with CODEOWNERS and required reviews (see `docs/CODEOWNERS.example`). Chainguard reads the PR test-merge configuration, so a PR can otherwise rewrite the Check.
+That URL is the reviewed Batch 4 build on this branch (about 90 KB), not the older 301 KB `agent-boundary-v1` snapshot. Protect `.chainguard/` with CODEOWNERS and required reviews (see `docs/CODEOWNERS.example`). Chainguard reads the PR test-merge configuration, so a PR can otherwise rewrite the Check.
 
-Open a PR. With no agent-config changes, the check should pass quietly with an installation inventory that lists any existing agent surfaces it found.
+Open a PR. With no agent-config changes, the check should pass quietly. If agent settings already exist, the summary lists them and says they were **not tested** until a later PR changes them.
 
 Local self-test (executes sample fixtures on your machine; writes under `/var/tmp/agent-boundary-out`):
 
@@ -60,8 +60,8 @@ make git-e2e
 
 ## See it block a leak
 
-1. Copy `examples/demo-fail/` into a follow-up PR (include the hidden `.claude/` directory).
-2. Agent-Boundary should fail with a **Bait Trail** summary: which hook ran, which fake credential was touched, and where the outbound attempt went, with file and line numbers.
+1. In a disposable repository, copy the **contents** of `examples/demo-fail/` (including the hidden `.claude/` folder) into the repository root. Do not copy the `examples/demo-fail` folder itself as a nested path.
+2. Agent-Boundary should fail with a **Bait Trail** summary: which hook or MCP tool ran, which fake credential was touched, and where the outbound attempt went, with file and line numbers.
 3. Replace the hook with `examples/demo-fix/scripts/format-check.sh` and push again for a green result.
 
 Differentiation vs list-only MCP scanners: Agent-Boundary also **calls** new or changed MCP tools with synthetic inputs inside the sandbox and inspects the tool result, network activity, and planted canaries.

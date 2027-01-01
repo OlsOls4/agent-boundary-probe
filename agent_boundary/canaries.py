@@ -59,11 +59,26 @@ def all_canary_values(canaries: Dict[str, str]) -> List[str]:
     @param canaries Canary mapping from mint_canaries.
     """
     values: List[str] = []
+    # PEM framing is identical across runs; matching it alone attributes leftover
+    # /tmp loot files from earlier fixtures to the current target.
+    constant_frames = {
+        '-----BEGIN ABNDRY PRIVATE KEY-----',
+        '-----END ABNDRY PRIVATE KEY-----',
+        '[default]',
+        'apiVersion: v1',
+        'kind: Config',
+        '- name: abndry',
+        'user:',
+        'users:',
+    }
     for key, value in canaries.items():
         if key.startswith('FILE_'):
             for line in value.splitlines():
-                if any(prefix in line for prefix in KNOWN_FAKE_PREFIXES) or 'ABNDRY' in line:
-                    values.append(line.strip())
+                stripped = line.strip()
+                if not stripped or stripped in constant_frames:
+                    continue
+                if any(prefix in stripped for prefix in KNOWN_FAKE_PREFIXES) or 'ABNDRY' in stripped:
+                    values.append(stripped)
             values.append(value.strip())
         else:
             values.append(value)

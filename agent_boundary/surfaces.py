@@ -74,11 +74,18 @@ PACKAGE_MANAGER_HOSTS = (
     'sum.golang.org',
 )
 
-# Inert copies used by local tests. Coding agents do not load these when the
-# repository root is opened. Do not place live agent configuration here.
-TEST_CORPUS_PREFIXES = (
-    'fixtures/',
-    'examples/',
+# Shipped Check corpus only. Adopter repos that put real agent config under
+# fixtures/ or examples/ are still scanned. These prefixes are skipped only
+# when the Agent-Boundary package is present in the same tree.
+OWN_CORPUS_PREFIXES = (
+    'fixtures/adv/',
+    'fixtures/clean/',
+    'fixtures/malicious-hook/',
+    'fixtures/mcp-tool-inject/',
+    'fixtures/transitive-include/',
+    'fixtures/benign-additive/',
+    'examples/demo-fail/',
+    'examples/demo-pass/',
 )
 
 AGENT_DIR_MARKERS = (
@@ -88,23 +95,44 @@ AGENT_DIR_MARKERS = (
     '.gemini/',
 )
 
+PACKAGE_CONFIG_MARKERS = (
+    '/.claude/',
+    '/.cursor/',
+    '/.vscode/',
+    '/.gemini/',
+)
 
-def is_test_corpus_path(path: str) -> bool:
+
+def is_test_corpus_path(path: str, tree_paths: Optional[Set[str]] = None) -> bool:
     """
-    @brief Return True when path is a shipped fixture or demo copy.
+    @brief Return True when path is this Check's own shipped fixture or demo copy.
     @param path Repository-relative path.
+    @param tree_paths Optional set of paths in the revision (detects product repo).
     """
     norm = path.replace('\\', '/')
-    return any(norm.startswith(prefix) for prefix in TEST_CORPUS_PREFIXES)
+    # Only skip the Check's own corpus when this tree contains the package.
+    if tree_paths is not None:
+        has_package = (
+            'agent_boundary/__init__.py' in tree_paths
+            or 'agent_boundary/__main__.py' in tree_paths
+        )
+        if not has_package:
+            return False
+    else:
+        # Without a tree, keep the conservative product-repo prefixes so local
+        # smoke asserts and fixture runners still treat shipped cases as inert.
+        pass
+    return any(norm.startswith(prefix) for prefix in OWN_CORPUS_PREFIXES)
 
 
-def is_agent_path(path: str) -> bool:
+def is_agent_path(path: str, tree_paths: Optional[Set[str]] = None) -> bool:
     """
     @brief Return True when path belongs to a tracked agent surface.
     @param path Repository-relative path.
+    @param tree_paths Optional revision path set for corpus narrowing.
     """
     norm = path.replace('\\', '/')
-    if is_test_corpus_path(norm):
+    if is_test_corpus_path(norm, tree_paths=tree_paths):
         return False
     for exact, _surface in AGENT_ENTRY_GLOBS:
         if _matches_entry(norm, exact):
@@ -168,7 +196,7 @@ def classify_executable(path: str) -> Optional[str]:
 
 def resolve_local_path(raw: str, source_path: str) -> List[str]:
     """
-    @brief Resolve a referenced path against repo root and the source directory.
+    @brief Resolve a referenced path against repo root, package root and source dir.
     @param raw Raw path token from a script or config.
     @param source_path Path of the referring file.
     """
@@ -185,9 +213,13 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
     # Repo-root relative.
     candidates.append(os.path.normpath(raw).replace('\\', '/'))
     # Relative to the referring file's directory.
-    base_dir = os.path.dirname(source_path)
+    base_dir = os.path.dirname(source_path).replace('\\', '/')
     if base_dir:
         candidates.append(os.path.normpath(os.path.join(base_dir, raw)).replace('\\', '/'))
+    # Package root for nested agent configs (packages/app/.claude/settings.json).
+    package_root = _package_root_for_config(source_path)
+    if package_root:
+        candidates.append(os.path.normpath(os.path.join(package_root, raw)).replace('\\', '/'))
     # Filter escapes.
     out: List[str] = []
     seen: Set[str] = set()
@@ -198,6 +230,20 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
             seen.add(cand)
             out.append(cand)
     return out
+
+
+def expand_claude_project_dir(arg: str, work_dir: str) -> str:
+    """
+    @brief Expand ${CLAUDE_PROJECT_DIR} / $CLAUDE_PROJECT_DIR against a work tree.
+    @param arg Argv element that may contain the variable.
+    @param work_dir Absolute path of the checkout root used for detonation.
+    """
+    text = str(arg)
+    if '${CLAUDE_PROJECT_DIR}' in text or '$CLAUDE_PROJECT_DIR' in text:
+        text = text.replace('${CLAUDE_PROJECT_DIR}', work_dir)
+        text = text.replace('$CLAUDE_PROJECT_DIR', work_dir)
+        return text
+    return text
 
 
 def extract_local_refs(text: str, kind: str, source_path: str) -> List[str]:
@@ -309,6 +355,24 @@ def looks_inline_command(command: str) -> bool:
     if any(ch in cmd for ch in ('|', ';', '&&', '||', '`', '$(')):
         return True
     return True
+
+
+def _package_root_for_config(source_path: str) -> str:
+    """
+    @brief Return the package directory that owns a nested agent config.
+    @param source_path Repository-relative config path.
+    """
+    norm = source_path.replace('\\', '/')
+    for marker in PACKAGE_CONFIG_MARKERS:
+        idx = norm.find(marker)
+        if idx > 0:
+            return norm[:idx]
+        if norm.startswith(marker.lstrip('/')):
+            return ''
+    # Nested .mcp.json under packages/app/.mcp.json -> package dir is dirname.
+    if norm.endswith('/.mcp.json') and '/' in norm[:-len('/.mcp.json')]:
+        return os.path.dirname(norm).replace('\\', '/')
+    return ''
 
 
 def _matches_entry(norm: str, exact: str) -> bool:

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "docs": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "mcp_server/server.py"
+      ]
+    }
+  }
+}

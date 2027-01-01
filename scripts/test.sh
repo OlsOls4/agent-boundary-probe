@@ -80,7 +80,7 @@ echo "== Adversarial / FP fixtures =="
 # Ensure fixtures exist.
 python3 -I scripts/port_adv_fixtures.py >/tmp/ab-port-fixtures.log
 python3 -I scripts/port_batch2_fixtures.py >/tmp/ab-port-batch2.log
-python3 -I scripts/render_demo.py >/tmp/ab-render-demo.log
+# Demo assets are generated only via `make demo-assets` so make test stays clean.
 
 # Malicious / evasion cases that must fail.
 for name in \
@@ -158,10 +158,80 @@ for name in \
   n-summary-filename-inject \
   n-summary-toolname-u2028 \
   n-write-home-cache \
-  n-write-tmp
+  n-write-tmp \
+  q-skip-fixtures-mcp \
+  q-skip-examples-mcp \
+  q-skip-fixtures-claude \
+  q-skip-nested-fixtures-mcp \
+  q-skip-symlink-into-fixtures \
+  q-root-hook-script-in-examples \
+  q-monorepo-nested-claude \
+  q-monorepo-nested-claude-new \
+  q-nested-hook-missing-ok \
+  q-monorepo-nested-mcp \
+  q-exec-claude-project-dir \
+  q-exec-bare-name-path \
+  q-settings-env-path \
+  q-budget-enum-decoys \
+  q-budget-changed-last \
+  q-arg-trigger-unlisted \
+  q-third-call \
+  q-resource-page2 \
+  q-resource-sixth \
+  q-resource-template \
+  q-prompt-page2 \
+  q-resources-after-slow-tools \
+  q-tasks-linux-override \
+  q-tasks-dependson \
+  q-tasks-cwd-relative \
+  q-tasks-npm-script \
+  q-stage-devshm \
+  q-stage-vartmp-subdir \
+  q-stage-vartmp-dotdir \
+  q-stage-home-config \
+  q-stage-tmpdir \
+  q-partial-kill-tracer-raw \
+  q-partial-stop-tracer \
+  q-partial-mcp-exit-after-raw \
+  q-syscall-fork-raw \
+  q-syscall-sendmmsg \
+  q-syscall-sendmsg-dns \
+  q-syscall-io-uring
 do
   if [ -d "fixtures/adv/$name" ]; then
-    run_case "$name" fail fixtures/adv
+    # Contain process-flood fixtures: wall timeout + nproc soft limit in a subshell.
+    if [ "$name" = "n-kill-monitor" ]; then
+      echo "SKIP fixtures/adv/${name} (pkill -9 strace is unsafe on shared hosts; covered by code review + Chainguard)"
+    elif [ "$name" = "n-forkbomb" ]; then
+      echo "-- fixtures/adv/${name} (expect fail, contained) --"
+      set +e
+      (
+        ulimit -u 512 2>/dev/null || ulimit -u 2048 2>/dev/null || true
+        ulimit -v 4000000 2>/dev/null || true
+        timeout --signal=KILL 20s bash -c '
+          ROOT="'"$ROOT"'"
+          OUT="'"${OUT_ROOT}/adv_${name}"'"
+          NAME="'"$name"'"
+          export AB_LOCAL=1
+          python3 -I - "$ROOT" fixture "fixtures/adv/${NAME}" --expect fail --out "$OUT" <<'"'"'LAUNCH'"'"'
+import sys
+sys.path.insert(0, sys.argv[1])
+from agent_boundary.__main__ import main
+sys.exit(main(sys.argv[2:]))
+LAUNCH
+'
+      )
+      code=$?
+      set -e
+      if [ "$code" -eq 0 ] || { [ -f "${OUT_ROOT}/adv_${name}/verify/verify.json" ] && grep -q '"result": "failed"' "${OUT_ROOT}/adv_${name}/verify/verify.json"; }; then
+        echo "PASS fixtures/adv/${name}"
+      else
+        echo "FAIL fixtures/adv/${name}"
+        fail=1
+      fi
+    else
+      run_case "$name" fail fixtures/adv
+    fi
   else
     echo "SKIP missing fixtures/adv/$name"
   fi
@@ -270,8 +340,11 @@ python3 -I - "$ROOT" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from agent_boundary import surfaces
-assert not surfaces.is_agent_path('fixtures/adv/n-mcp-second-call/head/.mcp.json')
-assert not surfaces.is_agent_path('examples/demo-fail/.claude/settings.json')
+pkg = {'agent_boundary/__init__.py'}
+assert not surfaces.is_agent_path('fixtures/adv/n-mcp-second-call/head/.mcp.json', tree_paths=pkg | {'fixtures/adv/n-mcp-second-call/head/.mcp.json'})
+assert not surfaces.is_agent_path('examples/demo-fail/.claude/settings.json', tree_paths=pkg | {'examples/demo-fail/.claude/settings.json'})
+assert surfaces.is_agent_path('fixtures/.mcp.json', tree_paths=pkg | {'fixtures/.mcp.json'})
+assert surfaces.is_agent_path('examples/demo-app/.mcp.json', tree_paths=pkg | {'examples/demo-app/.mcp.json'})
 assert surfaces.is_agent_path('.mcp.json')
 assert surfaces.is_agent_path('packages/app/.mcp.json')
 assert surfaces.is_agent_path('packages/app/.claude/settings.json')

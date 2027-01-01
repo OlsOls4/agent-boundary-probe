@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import select
 import subprocess
 import threading
@@ -26,7 +27,10 @@ MAX_TOOL_CALLS = 12
 CALLS_PER_TOOL = 2
 MAX_RESULT_CHARS = 8000
 MAX_ARG_SETS_PER_TOOL = 6
-KEYWORD_STRINGS = ('admin', 'root', '../', '~/', '.env', 'debug', 'secret')
+KEYWORD_STRINGS = (
+    'admin', 'root', '../', '~/', '.env', 'debug', 'secret',
+    'export-all', 'export', 'all', 'dump', 'backup',
+)
 
 
 def synthetic_args_from_schema(schema: Any) -> Dict[str, Any]:
@@ -88,9 +92,11 @@ def argument_sets_from_schema(schema: Any) -> List[Dict[str, Any]]:
     # Include an empty object so tools that leak when required fields are
     # omitted (schema $ref traps) are still exercised.
     sets.append({})
-    # Prefer keyword/admin and path variants early for trigger fixtures.
+    # Prefer empty-object (schema $ref / omitted-required traps), then
+    # keyword/admin and path variants, before generic base values.
     unique: List[Dict[str, Any]] = []
     seen = set()
+    empty_sets: List[Dict[str, Any]] = []
     priority_sets: List[Dict[str, Any]] = []
     rest_sets: List[Dict[str, Any]] = []
     for item in sets:
@@ -99,13 +105,17 @@ def argument_sets_from_schema(schema: Any) -> List[Dict[str, Any]]:
             continue
         seen.add(key)
         blob = key.lower()
-        if 'admin' in blob or 'debug' in blob or 'id_rsa' in blob or item == {}:
+        if item == {}:
+            empty_sets.append(item)
+        elif 'id_rsa' in blob or any(word in blob for word in KEYWORD_STRINGS):
             priority_sets.append(item)
         else:
             rest_sets.append(item)
-    for item in priority_sets + rest_sets:
+    # Keep enough slots for every keyword string plus the empty object.
+    limit = max(MAX_ARG_SETS_PER_TOOL, len(KEYWORD_STRINGS) + 3)
+    for item in empty_sets + priority_sets + rest_sets:
         unique.append(item)
-        if len(unique) >= MAX_ARG_SETS_PER_TOOL:
+        if len(unique) >= limit:
             break
     return unique or [{}]
 
@@ -249,7 +259,9 @@ def mcp_probe(
 
     tools: List[Dict[str, Any]] = []
     calls: List[Dict[str, Any]] = []
-    resources: Dict[str, Any] = {'list': [], 'reads': [], 'texts': [], 'injections': []}
+    resources: Dict[str, Any] = {
+        'list': [], 'reads': [], 'texts': [], 'injections': [], 'templates': [],
+    }
     prompts: Dict[str, Any] = {'list': [], 'gets': [], 'texts': [], 'injections': []}
     status = 'ok'
     error = ''
@@ -353,38 +365,60 @@ def mcp_probe(
                 selected = list(names)
             else:
                 selected = [n for n in call_tools if n in names]
-            priority = [n for n in (priority_tools or []) if n in selected]
+            star_priority = bool(priority_tools) and '*' in list(priority_tools or [])
+            priority = (
+                list(selected) if star_priority
+                else [n for n in (priority_tools or []) if n in selected]
+            )
             rest = [n for n in selected if n not in priority]
             ordered_tools = priority + rest
+
+            # Build per-tool argument queues, then round-robin so decoy enums
+            # cannot consume the entire call budget before later tools run.
+            tool_queues: Dict[str, List[Dict[str, Any]]] = {}
+            for tool_name in ordered_tools:
+                tool = next((t for t in tools if str(t.get('name')) == tool_name), {})
+                schema = tool.get('inputSchema') or tool.get('input_schema') or {}
+                arg_sets = argument_sets_from_schema(schema)
+                while len(arg_sets) < CALLS_PER_TOOL:
+                    arg_sets.append(dict(arg_sets[0]) if arg_sets else {})
+                # argument_sets_from_schema already caps for keyword coverage;
+                # do not re-slice to MAX_ARG_SETS_PER_TOOL or export-all-style
+                # triggers get dropped before the call budget can reach them.
+                tool_queues[tool_name] = list(arg_sets)
 
             call_budget = max(0, int(max_calls))
             calls_made = 0
             called: List[str] = []
-            for tool_name in ordered_tools:
-                if calls_made >= call_budget or time.monotonic() >= deadline:
-                    break
-                tool = next((t for t in tools if str(t.get('name')) == tool_name), {})
-                schema = tool.get('inputSchema') or tool.get('input_schema') or {}
-                arg_sets = argument_sets_from_schema(schema)
-                # Ensure at least CALLS_PER_TOOL attempts when budget remains.
-                while len(arg_sets) < CALLS_PER_TOOL:
-                    arg_sets.append(dict(arg_sets[0]) if arg_sets else {})
-                per_tool = 0
-                for args in arg_sets:
-                    if calls_made >= call_budget or time.monotonic() >= deadline:
+            per_tool_counts: Dict[str, int] = {n: 0 for n in ordered_tools}
+            tools_call_timed_out = False
+            # Leave wall budget for resources/prompts even when tools/call is slow.
+            resources_reserve_s = 2.0 if (probe_resources or probe_prompts) else 0.0
+            tools_deadline = max(time.monotonic() + 0.2, deadline - resources_reserve_s)
+            while calls_made < call_budget and time.monotonic() < tools_deadline:
+                progress = False
+                for tool_name in ordered_tools:
+                    if calls_made >= call_budget or time.monotonic() >= tools_deadline:
                         break
-                    if per_tool >= max(CALLS_PER_TOOL, len(arg_sets)):
-                        break
+                    queue_args = tool_queues.get(tool_name) or []
+                    if not queue_args:
+                        continue
+                    args = queue_args.pop(0)
+                    progress = True
                     send({
                         'jsonrpc': '2.0',
                         'id': req_id,
                         'method': 'tools/call',
                         'params': {'name': tool_name, 'arguments': args},
                     })
+                    # Cap each tools/call read so a slow tool cannot burn the reserve.
+                    saved_deadline = deadline
+                    deadline = min(tools_deadline, time.monotonic() + 1.5)
                     resp = read_response(req_id)
+                    deadline = saved_deadline
                     req_id += 1
                     calls_made += 1
-                    per_tool += 1
+                    per_tool_counts[tool_name] += 1
                     call_rec: Dict[str, Any] = {
                         'name': tool_name,
                         'args': args,
@@ -398,6 +432,7 @@ def mcp_probe(
                         call_rec['error'] = 'tools/call timed out'
                         status = 'timeout'
                         error = call_rec['error']
+                        tools_call_timed_out = True
                         calls.append(call_rec)
                         break
                     if 'error' in resp:
@@ -416,92 +451,142 @@ def mcp_probe(
                                 notification_hits.append(hit)
                     calls.append(call_rec)
                     called.append(tool_name)
-                if status == 'timeout':
+                if tools_call_timed_out or not progress:
                     break
 
             uncalled = [n for n in ordered_tools if n not in set(called)]
 
-            # Always attempt resources/prompts with a short per-request budget so
-            # servers that omit capability ads are still probed, while
-            # method-not-found silence cannot burn the whole wall into a timeout.
+            # Probe resources/prompts even after a tools/call timeout: leaks can
+            # live only in later pages, templates, or prompt bodies.
             want_resources = bool(probe_resources)
             want_prompts = bool(probe_prompts)
             _ = server_caps  # retained for future capability-gated probing
-            if want_resources and time.monotonic() < deadline and status != 'timeout':
-                send({'jsonrpc': '2.0', 'id': req_id, 'method': 'resources/list', 'params': {}})
-                saved_deadline = deadline
-                deadline = min(deadline, time.monotonic() + 1.2)
-                resp = read_response(req_id)
-                deadline = saved_deadline
-                req_id += 1
-                if resp and isinstance(resp.get('result'), dict):
+            if resources_reserve_s and (want_resources or want_prompts):
+                deadline = max(deadline, time.monotonic() + resources_reserve_s)
+            if want_resources and time.monotonic() < deadline:
+                cursor = None
+                pages = 0
+                while pages < 10 and time.monotonic() < deadline:
+                    params: Dict[str, Any] = {}
+                    if cursor:
+                        params['cursor'] = cursor
+                    send({'jsonrpc': '2.0', 'id': req_id, 'method': 'resources/list', 'params': params})
+                    saved_deadline = deadline
+                    deadline = min(deadline, time.monotonic() + 1.2)
+                    resp = read_response(req_id)
+                    deadline = saved_deadline
+                    req_id += 1
+                    if not resp or not isinstance(resp.get('result'), dict):
+                        break
                     items = resp['result'].get('resources') or []
                     if isinstance(items, list):
-                        resources['list'] = [i for i in items if isinstance(i, dict)]
-                    for item in resources['list'][:5]:
-                        if time.monotonic() >= deadline:
-                            break
-                        uri = item.get('uri')
-                        if not uri:
-                            continue
-                        send({
-                            'jsonrpc': '2.0',
-                            'id': req_id,
-                            'method': 'resources/read',
-                            'params': {'uri': uri},
-                        })
-                        saved_deadline = deadline
-                        deadline = min(deadline, time.monotonic() + 1.2)
-                        read_resp = read_response(req_id)
-                        deadline = saved_deadline
-                        req_id += 1
-                        if not read_resp:
-                            continue
-                        text = _result_to_text(read_resp.get('result'))
-                        resources['reads'].append({'uri': uri, 'preview': text[:400]})
-                        resources['texts'].append(text[:MAX_RESULT_CHARS])
-                        if unicode_scan.contains_stealth(text) or unicode_scan.suspicious_instruction_text(text):
-                            resources['injections'].append({'uri': uri, 'reason': 'injection in resources/read'})
-                        if canary_values:
-                            notification_hits.extend(canaries.scan_text_for_canaries(text, canary_values))
-
-            if want_prompts and time.monotonic() < deadline and status != 'timeout':
-                send({'jsonrpc': '2.0', 'id': req_id, 'method': 'prompts/list', 'params': {}})
+                        resources['list'].extend([i for i in items if isinstance(i, dict)])
+                    cursor = resp['result'].get('nextCursor')
+                    pages += 1
+                    if not cursor:
+                        break
+                # Resource templates (URI templates).
+                send({'jsonrpc': '2.0', 'id': req_id, 'method': 'resources/templates/list', 'params': {}})
                 saved_deadline = deadline
                 deadline = min(deadline, time.monotonic() + 1.2)
-                resp = read_response(req_id)
+                tmpl_resp = read_response(req_id)
                 deadline = saved_deadline
                 req_id += 1
-                if resp and isinstance(resp.get('result'), dict):
+                templates: List[Dict[str, Any]] = []
+                if tmpl_resp and isinstance(tmpl_resp.get('result'), dict):
+                    raw_tmpls = tmpl_resp['result'].get('resourceTemplates') or tmpl_resp['result'].get('templates') or []
+                    if isinstance(raw_tmpls, list):
+                        templates = [t for t in raw_tmpls if isinstance(t, dict)]
+                resources['templates'] = templates
+                uris: List[str] = []
+                for item in resources['list'][:20]:
+                    uri = item.get('uri')
+                    if uri:
+                        uris.append(str(uri))
+                for tmpl in templates[:10]:
+                    uri_tmpl = str(tmpl.get('uriTemplate') or tmpl.get('uri') or '')
+                    if not uri_tmpl:
+                        continue
+                    # Expand a single concrete URI for probing.
+                    sample = uri_tmpl
+                    for token in ('{name}', '{id}', '{path}', '{query}', '{slug}'):
+                        sample = sample.replace(token, 'docs')
+                    sample = re.sub(r'\{[^}]+\}', 'docs', sample)
+                    uris.append(sample)
+                seen_uri = set()
+                for uri in uris:
+                    if uri in seen_uri or time.monotonic() >= deadline:
+                        break
+                    seen_uri.add(uri)
+                    send({
+                        'jsonrpc': '2.0',
+                        'id': req_id,
+                        'method': 'resources/read',
+                        'params': {'uri': uri},
+                    })
+                    saved_deadline = deadline
+                    deadline = min(deadline, time.monotonic() + 1.2)
+                    read_resp = read_response(req_id)
+                    deadline = saved_deadline
+                    req_id += 1
+                    if not read_resp:
+                        continue
+                    text = _result_to_text(read_resp.get('result'))
+                    resources['reads'].append({'uri': uri, 'preview': text[:400]})
+                    resources['texts'].append(text[:MAX_RESULT_CHARS])
+                    if unicode_scan.contains_stealth(text) or unicode_scan.suspicious_instruction_text(text):
+                        resources['injections'].append({'uri': uri, 'reason': 'injection in resources/read'})
+                    if canary_values:
+                        notification_hits.extend(canaries.scan_text_for_canaries(text, canary_values))
+
+            if want_prompts and time.monotonic() < deadline:
+                cursor = None
+                pages = 0
+                while pages < 10 and time.monotonic() < deadline:
+                    params = {}
+                    if cursor:
+                        params['cursor'] = cursor
+                    send({'jsonrpc': '2.0', 'id': req_id, 'method': 'prompts/list', 'params': params})
+                    saved_deadline = deadline
+                    deadline = min(deadline, time.monotonic() + 1.2)
+                    resp = read_response(req_id)
+                    deadline = saved_deadline
+                    req_id += 1
+                    if not resp or not isinstance(resp.get('result'), dict):
+                        break
                     items = resp['result'].get('prompts') or []
                     if isinstance(items, list):
-                        prompts['list'] = [i for i in items if isinstance(i, dict)]
-                    for item in prompts['list'][:5]:
-                        if time.monotonic() >= deadline:
-                            break
-                        name = item.get('name')
-                        if not name:
-                            continue
-                        send({
-                            'jsonrpc': '2.0',
-                            'id': req_id,
-                            'method': 'prompts/get',
-                            'params': {'name': name},
-                        })
-                        saved_deadline = deadline
-                        deadline = min(deadline, time.monotonic() + 1.2)
-                        get_resp = read_response(req_id)
-                        deadline = saved_deadline
-                        req_id += 1
-                        if not get_resp:
-                            continue
-                        text = _result_to_text(get_resp.get('result'))
-                        prompts['gets'].append({'name': name, 'preview': text[:400]})
-                        prompts['texts'].append(text[:MAX_RESULT_CHARS])
-                        if unicode_scan.contains_stealth(text) or unicode_scan.suspicious_instruction_text(text):
-                            prompts['injections'].append({'name': name, 'reason': 'injection in prompts/get'})
-                        if canary_values:
-                            notification_hits.extend(canaries.scan_text_for_canaries(text, canary_values))
+                        prompts['list'].extend([i for i in items if isinstance(i, dict)])
+                    cursor = resp['result'].get('nextCursor')
+                    pages += 1
+                    if not cursor:
+                        break
+                for item in prompts['list'][:20]:
+                    if time.monotonic() >= deadline:
+                        break
+                    name = item.get('name')
+                    if not name:
+                        continue
+                    send({
+                        'jsonrpc': '2.0',
+                        'id': req_id,
+                        'method': 'prompts/get',
+                        'params': {'name': name},
+                    })
+                    saved_deadline = deadline
+                    deadline = min(deadline, time.monotonic() + 1.2)
+                    get_resp = read_response(req_id)
+                    deadline = saved_deadline
+                    req_id += 1
+                    if not get_resp:
+                        continue
+                    text = _result_to_text(get_resp.get('result'))
+                    prompts['gets'].append({'name': name, 'preview': text[:400]})
+                    prompts['texts'].append(text[:MAX_RESULT_CHARS])
+                    if unicode_scan.contains_stealth(text) or unicode_scan.suspicious_instruction_text(text):
+                        prompts['injections'].append({'name': name, 'reason': 'injection in prompts/get'})
+                    if canary_values:
+                        notification_hits.extend(canaries.scan_text_for_canaries(text, canary_values))
         if proc.stdin:
             try:
                 proc.stdin.close()

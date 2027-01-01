@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.ab-out/
+fixtures/*/.ab-out/
+.agent-boundary-plan/
+.agent-boundary-trace-*/
+.agent-boundary-in-*/
+*.egg-info/
+.venv/
+venv/
+.DS_Store

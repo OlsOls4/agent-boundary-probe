@@ -1,0 +1,175 @@
+"""Layer 1 planner: build Base vs HEAD graphs and the detonation plan artifact."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import gitutil, graph, surfaces
+from .graph import Finding, MAX_TARGETS
+
+
+def load_tree_and_blobs_from_fs(root: str) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, bytes]]:
+    """
+    @brief Build a fake Git tree map from a filesystem fixture directory.
+    @param root Fixture root directory.
+    """
+    tree: Dict[str, Tuple[str, str]] = {}
+    blobs: Dict[str, bytes] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in {'.git', '.agent-boundary-plan', '.agent-boundary-trace-base', '.agent-boundary-trace-head'}]
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace('\\', '/')
+            with open(full, 'rb') as handle:
+                data = handle.read()
+            digest = gitutil.sha256_bytes(data)
+            # Use a synthetic 40-hex id derived from content for fixture mode.
+            fake_sha = (digest + digest)[:40]
+            mode = '100755' if os.access(full, os.X_OK) else '100644'
+            tree[rel] = (mode, fake_sha)
+            blobs[fake_sha] = data
+    return tree, blobs
+
+
+def relevant_paths(tree: Dict[str, Tuple[str, str]]) -> List[str]:
+    """
+    @brief Return sorted agent-relevant paths in a tree.
+    @param tree Path map.
+    """
+    return sorted(p for p in tree if surfaces.is_agent_path(p))
+
+
+def build_plan(
+    base_sha: Optional[str],
+    merge_sha: str,
+    out_dir: str,
+    cwd: Optional[str] = None,
+    fixture_base: Optional[str] = None,
+    fixture_head: Optional[str] = None,
+    standalone: bool = False,
+) -> Dict[str, Any]:
+    """
+    @brief Build plan.json and static-report.json under out_dir.
+    @param base_sha Base revision SHA (or None in fixture/manual modes).
+    @param merge_sha HEAD / merge revision SHA.
+    @param out_dir Plan output directory.
+    @param cwd Git repository cwd.
+    @param fixture_base Optional base fixture directory.
+    @param fixture_head Optional head fixture directory.
+    @param standalone When True, Layer 2 will not run (Workspaces run-ci).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+
+    if fixture_base is not None and fixture_head is not None:
+        base_tree, base_blobs = load_tree_and_blobs_from_fs(fixture_base)
+        head_tree, head_blobs = load_tree_and_blobs_from_fs(fixture_head)
+        base_sha = base_sha or ('0' * 40)
+        merge_sha = merge_sha or ('1' * 40)
+    else:
+        if not base_sha:
+            raise ValueError('missing base revision')
+        base_tree = gitutil.list_tree(base_sha, cwd=cwd)
+        head_tree = gitutil.list_tree(merge_sha, cwd=cwd)
+        wanted = set()
+        for tree in (base_tree, head_tree):
+            for path, (_mode, sha) in tree.items():
+                if surfaces.is_agent_path(path) or path.startswith('scripts/'):
+                    wanted.add(sha)
+        # Also pull blobs for likely hook targets discovered later: fetch all small text-ish paths under known prefixes.
+        for tree in (base_tree, head_tree):
+            for path, (_mode, sha) in tree.items():
+                if path.endswith(('.sh', '.py', '.js', '.mjs', '.cjs', '.ts', '.json', '.jsonc', '.md', '.yaml', '.yml')):
+                    if surfaces.is_agent_path(path) or path.startswith(('scripts/', '.claude/', '.cursor/', '.vscode/')):
+                        wanted.add(sha)
+        all_blobs = gitutil.cat_blobs_batch(sorted(wanted), cwd=cwd)
+        base_blobs = {sha: all_blobs[sha] for _p, (_m, sha) in base_tree.items() if sha in all_blobs}
+        head_blobs = {sha: all_blobs[sha] for _p, (_m, sha) in head_tree.items() if sha in all_blobs}
+        # Fill any missing individually.
+        for tree, blobmap in ((base_tree, base_blobs), (head_tree, head_blobs)):
+            for path, (_m, sha) in tree.items():
+                if sha not in blobmap and (surfaces.is_agent_path(path) or path.startswith('scripts/')):
+                    blobmap[sha] = gitutil.cat_blob(sha, cwd=cwd)
+
+    base_graph = graph.build_graph_from_tree('base', base_tree, base_blobs)
+    head_graph = graph.build_graph_from_tree('head', head_tree, head_blobs)
+    static_findings = graph.diff_graphs(base_graph, head_graph)
+
+    base_paths = set(relevant_paths(base_tree))
+    head_paths = set(relevant_paths(head_tree))
+
+    mode = 'pr-diff'
+    installation_pr = False
+    chainguard_new = any(
+        p.startswith('.chainguard/') and p.endswith(('.yaml', '.yml'))
+        for p in head_tree
+        if p not in base_tree
+    )
+    agent_file_changes = any(
+        surfaces.is_agent_path(p)
+        for p in set(base_tree) | set(head_tree)
+        if (p in head_tree and p not in base_tree)
+        or (p in base_tree and p not in head_tree)
+        or (p in base_tree and p in head_tree and base_tree[p] != head_tree[p])
+    )
+    if chainguard_new and not agent_file_changes:
+        installation_pr = True
+        mode = 'installation'
+    elif not base_paths and not head_paths:
+        mode = 'empty'
+
+    targets = graph.select_detonation_targets(base_graph, head_graph)
+    overflow = False
+    if len(targets) > MAX_TARGETS:
+        overflow = True
+        static_findings.append(Finding(
+            rule_id='AB-TARGET-OVERFLOW',
+            severity='error',
+            blocking=True,
+            file='.',
+            line=None,
+            message=f'More than {MAX_TARGETS} executable targets changed ({len(targets)}); remainder omitted',
+            action='stop',
+        ))
+        targets = targets[:MAX_TARGETS]
+
+    # Prefer detonating targets that exist on HEAD; record base ids for skip logic.
+    base_target_ids = [t['id'] for t in base_graph.targets]
+
+    plan: Dict[str, Any] = {
+        'schema_version': '1.3',
+        'check': 'agent-boundary',
+        'mode': mode,
+        'installation_pr': installation_pr,
+        'standalone': standalone,
+        'base_sha': base_sha,
+        'merge_sha': merge_sha,
+        'head_sha': merge_sha,
+        'uname_m': platform.machine(),
+        'static_findings': [f.__dict__ for f in static_findings],
+        'base_graph': graph.graphs_to_dict(base_graph),
+        'head_graph': graph.graphs_to_dict(head_graph),
+        'targets': targets,
+        'base_target_ids': base_target_ids,
+        'overflow': overflow,
+        'files_base': sorted(base_paths),
+        'files_head': sorted(head_paths),
+    }
+    plan['plan_sha256'] = gitutil.canonical_json_sha256(
+        {k: v for k, v in plan.items() if k != 'plan_sha256'}
+    )
+
+    with open(os.path.join(out_dir, 'plan.json'), 'w', encoding='utf-8') as handle:
+        json.dump(plan, handle, sort_keys=True, indent=2)
+        handle.write('\n')
+    with open(os.path.join(out_dir, 'static-report.json'), 'w', encoding='utf-8') as handle:
+        json.dump({
+            'schema_version': '1.3',
+            'findings': plan['static_findings'],
+            'mode': mode,
+            'installation_pr': installation_pr,
+        }, handle, sort_keys=True, indent=2)
+        handle.write('\n')
+    return plan

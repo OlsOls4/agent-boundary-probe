@@ -62,7 +62,8 @@ with zipfile.ZipFile(io.BytesIO(raw)) as zf:
     zf.extractall(dest)
 EMBED
 mkdir -p .agent-boundary-pkg .agent-boundary-plan
-cp -a "$AB_EMBED_DIR"/. .agent-boundary-pkg/
+# Do not use cp -a: Chainguard guests cannot preserve ownership/attrs.
+cp -R "$AB_EMBED_DIR"/. .agent-boundary-pkg/
 AB_PY_ROOT="$(pwd)/.agent-boundary-pkg"
 export AB_PY_ROOT
 ab_run() {{

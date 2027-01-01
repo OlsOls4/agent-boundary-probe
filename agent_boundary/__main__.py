@@ -16,10 +16,14 @@ from . import detonate, gitutil, plan, verify
 
 def _safe_out_dir(requested: str, cwd: Optional[str] = None) -> str:
     """
-    @brief Redirect outs that land inside the repo under test to /var/tmp.
+    @brief On local runs, redirect outs that land inside the repo to /var/tmp.
     @param requested Requested output directory.
     @param cwd Repository cwd used for containment checks.
     """
+    # Chainguard DAG jobs exchange artifacts under the checkout (for example
+    # `.agent-boundary-plan/`). Only rewrite paths for AB_LOCAL simulations.
+    if os.environ.get('AB_LOCAL') != '1':
+        return requested
     req = os.path.abspath(requested)
     root = os.path.abspath(cwd or os.getcwd())
     if req == root or req.startswith(root + os.sep):

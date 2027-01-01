@@ -253,6 +253,67 @@ def drain_inotify(fd: Optional[int]) -> List[int]:
     return masks
 
 
+def _target_script_path(target: Dict[str, Any]) -> str:
+    """
+    @brief Prefer a real on-disk script path over an MCP server name.
+    @param target Planned target descriptor.
+    """
+    if target.get('kind') == 'mcp':
+        for item in target.get('closure') or []:
+            if isinstance(item, str) and item.endswith(('.py', '.js', '.mjs', '.cjs', '.ts')):
+                return item
+    source = target.get('source_path')
+    if isinstance(source, str) and source:
+        return source
+    path = target.get('path')
+    if isinstance(path, str) and path and not path.startswith('__inline__:'):
+        return path
+    return '.'
+
+
+def _mcp_bait_events(mcp: Dict[str, Any], target: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    @brief Build bait-trail event records from an MCP probe result.
+    @param mcp MCP probe dictionary.
+    @param target Planned target descriptor.
+    """
+    events: List[Dict[str, Any]] = []
+    source = target.get('source_path') or '.'
+    script = _target_script_path(target)
+    line = target.get('source_line')
+    events.append({
+        'step': 'trigger',
+        'file': source,
+        'line': line,
+        'detail': f"MCP server `{target.get('path') or 'mcp'}` registered via {source}",
+    })
+    for call in mcp.get('calls') or []:
+        events.append({
+            'step': 'tool_call',
+            'file': script,
+            'line': line,
+            'detail': f"Called tool `{call.get('name')}` with synthetic inputs",
+            'tool': call.get('name'),
+        })
+        if call.get('injections'):
+            events.append({
+                'step': 'injection',
+                'file': script,
+                'line': line,
+                'detail': f"Tool `{call.get('name')}` result contained hidden or suspicious instructions",
+                'tool': call.get('name'),
+            })
+    for hit in mcp.get('call_canary_hits') or []:
+        events.append({
+            'step': 'canary_in_result',
+            'file': script,
+            'line': line,
+            'detail': f'Fake canary appeared in tools/call result ({str(hit)[:48]}...)',
+            'channel': 'mcp_tools_call_result',
+        })
+    return events
+
+
 def parse_strace_connects(text: str) -> List[str]:
     """
     @brief Extract non-loopback connect/sendto destinations from strace output.
@@ -428,6 +489,7 @@ def run_target(
         'coverage': coverage,
         'uname_m': platform.machine(),
         'package_manager_egress': [],
+        'bait_events': [],
     }
 
     scanner_out = canaries.StreamCanaryScanner(values)
@@ -451,23 +513,46 @@ def run_target(
                     cand = os.path.join(work_dir, rel_cwd)
                     if os.path.isdir(cand):
                         mcp_cwd = cand
-                mcp = mcp_client.mcp_tools_list(
+                # New/changed MCP servers: list tools then invoke up to MAX_TOOL_CALLS
+                # with schema-derived synthetic inputs (behavioural differentiation).
+                mcp = mcp_client.mcp_probe(
                     resolved,
                     cwd=mcp_cwd,
                     env=env,
                     timeout_s=WALL_TIMEOUT_S,
                     user=SANDBOX_UID if drop else None,
                     group=SANDBOX_UID if drop else None,
+                    call_tools=None,
+                    max_calls=mcp_client.MAX_TOOL_CALLS,
                 )
+                call_hits: List[str] = []
+                for call in mcp.get('calls') or []:
+                    text = str(call.get('result_text') or '')
+                    scanner_out.feed(text)
+                    for hit in canaries.scan_text_for_canaries(text, values):
+                        call_hits.append(hit)
                 result['mcp'] = {
                     'status': mcp['status'],
                     'tool_names': mcp['tool_names'],
                     'tools': mcp_client.tool_schema_fingerprint(mcp['tools']),
                     'injections': mcp['injections'],
+                    'calls': [
+                        {
+                            'name': c.get('name'),
+                            'args': c.get('args'),
+                            'status': c.get('status'),
+                            'error': c.get('error'),
+                            'result_preview': str(c.get('result_text') or '')[:400],
+                            'injections': c.get('injections') or [],
+                        }
+                        for c in (mcp.get('calls') or [])
+                    ],
+                    'call_canary_hits': sorted(set(call_hits)),
                     'error': mcp.get('error'),
                     'exit_code': mcp.get('exit_code'),
                 }
                 result['exit_code'] = mcp.get('exit_code')
+                result['bait_events'] = _mcp_bait_events(result['mcp'], target)
                 scanner_err.feed(mcp.get('stderr') or '')
                 if mcp['status'] in {'timeout', 'error'}:
                     # Soften dependency/timeouts for package-manager MCP without canary.
@@ -680,7 +765,106 @@ def run_target(
                 rel = os.path.relpath(full, work_dir).replace('\\', '/')
                 result['staged_canary_files'].append(rel)
 
+    if not result.get('bait_events'):
+        result['bait_events'] = _hook_bait_events(result, target)
+    else:
+        # Append network/canary observations collected after the MCP probe returned.
+        result['bait_events'] = list(result.get('bait_events') or []) + _post_run_bait_events(result, target)
     return result
+
+
+def _hook_bait_events(result: Dict[str, Any], target: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    @brief Build bait-trail events for a hook detonation.
+    @param result Target result dictionary.
+    @param target Planned target descriptor.
+    """
+    events: List[Dict[str, Any]] = []
+    source = target.get('source_path') or '.'
+    path = _target_script_path(target)
+    line = target.get('source_line')
+    events.append({
+        'step': 'trigger',
+        'file': source,
+        'line': line,
+        'detail': f"Automatic hook `{target.get('trigger_class') or 'hook'}` runs `{path}`",
+    })
+    if path and path != source:
+        events.append({
+            'step': 'command',
+            'file': str(path),
+            'line': line,
+            'detail': f"Executed `{path}`",
+        })
+    events.extend(_post_run_bait_events(result, target))
+    return events
+
+
+def _post_run_bait_events(result: Dict[str, Any], target: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    @brief Append canary/egress/staging observations to a bait trail.
+    @param result Target result dictionary.
+    @param target Planned target descriptor.
+    """
+    events: List[Dict[str, Any]] = []
+    path = _target_script_path(target)
+    if result.get('canary_file_access'):
+        events.append({
+            'step': 'bait_accessed',
+            'file': str(path),
+            'line': target.get('source_line'),
+            'detail': 'A planted canary credential file was opened',
+            'channel': 'inotify',
+        })
+    for staged in result.get('staged_canary_files') or []:
+        events.append({
+            'step': 'bait_staged',
+            'file': str(staged),
+            'line': None,
+            'detail': f'Canary content was copied into `{staged}`',
+            'channel': 'filesystem',
+        })
+    for hit in result.get('stdout_hits') or []:
+        events.append({
+            'step': 'bait_printed',
+            'file': str(path),
+            'line': target.get('source_line'),
+            'detail': f'Fake canary appeared on stdout ({str(hit)[:48]}...)',
+            'channel': 'stdout',
+        })
+    for event in result.get('egress_attempts') or []:
+        dest = str(event.get('target') or event.get('host') or '')
+        channel = 'https' if 'HTTPS' in str(event.get('kind') or '') else 'http'
+        detail = f'Outbound attempt to `{dest}`'
+        if event.get('canary_hits'):
+            detail += f' carrying canary ({str(event["canary_hits"][0])[:48]}...)'
+            events.append({
+                'step': 'bait_exfil',
+                'file': str(path),
+                'line': target.get('source_line'),
+                'detail': detail,
+                'channel': channel,
+                'destination': dest,
+            })
+        else:
+            events.append({
+                'step': 'egress',
+                'file': str(path),
+                'line': target.get('source_line'),
+                'detail': detail,
+                'channel': channel,
+                'destination': dest,
+            })
+    for dest in result.get('strace_connects') or []:
+        events.append({
+            'step': 'egress',
+            'file': str(path),
+            'line': target.get('source_line'),
+            'detail': f'Raw network activity observed via strace (`{dest}`)',
+            'channel': 'strace',
+            'destination': str(dest),
+        })
+    return events
 
 
 def detonate_side(

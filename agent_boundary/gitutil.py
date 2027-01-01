@@ -203,6 +203,16 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def git_blob_sha(data: bytes) -> str:
+    """
+    @brief Return the Git blob object id (SHA-1) for raw file bytes.
+    @param data Raw blob contents (no header).
+    """
+    # Match `git hash-object` so fixture-mode fingerprints equal git-mode ones.
+    header = f'blob {len(data)}\0'.encode('ascii')
+    return hashlib.sha1(header + data).hexdigest()
+
+
 def canonical_json_sha256(obj: object) -> str:
     """
     @brief SHA-256 of canonical JSON (sorted keys, compact separators).

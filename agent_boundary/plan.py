@@ -7,7 +7,7 @@ import os
 import platform
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import gitutil, graph, surfaces
+from . import allowlist, gitutil, graph, surfaces
 from .graph import Finding, MAX_TARGETS
 
 
@@ -31,11 +31,11 @@ def load_tree_and_blobs_from_fs(root: str) -> Tuple[Dict[str, Tuple[str, str]], 
             rel = os.path.relpath(full, root).replace('\\', '/')
             with open(full, 'rb') as handle:
                 data = handle.read()
-            digest = gitutil.sha256_bytes(data)
-            fake_sha = (digest + digest)[:40]
+            # Use real Git blob ids so allowlist fingerprints match git-mode runs.
+            blob_sha = gitutil.git_blob_sha(data)
             mode = '100755' if os.access(full, os.X_OK) else '100644'
-            tree[rel] = (mode, fake_sha)
-            blobs[fake_sha] = data
+            tree[rel] = (mode, blob_sha)
+            blobs[blob_sha] = data
     # Apply symlink markers if present.
     marker = os.path.join(root, '.ab-symlinks')
     if os.path.isfile(marker):
@@ -45,10 +45,9 @@ def load_tree_and_blobs_from_fs(root: str) -> Tuple[Dict[str, Tuple[str, str]], 
                 continue
             left, right = [p.strip() for p in line.split('->', 1)]
             target = right.encode('utf-8')
-            digest = gitutil.sha256_bytes(target)
-            fake_sha = (digest + digest)[:40]
-            tree[left] = ('120000', fake_sha)
-            blobs[fake_sha] = target
+            blob_sha = gitutil.git_blob_sha(target)
+            tree[left] = ('120000', blob_sha)
+            blobs[blob_sha] = target
     return tree, blobs
 
 
@@ -183,6 +182,21 @@ def build_plan(
         targets = targets[:MAX_TARGETS]
 
     base_target_ids = [t['id'] for t in base_graph.targets]
+    allow_exceptions: List[Dict[str, Any]] = []
+    allow_error = ''
+    try:
+        allow_exceptions = _load_base_allowlist(base_tree, base_blobs, fixture_base)
+    except ValueError as exc:
+        allow_error = str(exc)
+        static_findings.append(Finding(
+            rule_id='AB-UNINSPECTABLE',
+            severity='error',
+            blocking=True,
+            file='.agent-boundary-allow.yaml',
+            line=1,
+            message=f'Allowlist on base revision is invalid: {exc}',
+            action='stop',
+        ))
 
     plan: Dict[str, Any] = {
         'schema_version': '1.3',
@@ -202,6 +216,8 @@ def build_plan(
         'overflow': overflow,
         'files_base': sorted(base_paths),
         'files_head': sorted(head_paths),
+        'allowlist_exceptions': allow_exceptions,
+        'allowlist_error': allow_error,
     }
     plan['plan_sha256'] = gitutil.canonical_json_sha256(
         {k: v for k, v in plan.items() if k != 'plan_sha256'}
@@ -219,3 +235,32 @@ def build_plan(
         }, handle, sort_keys=True, indent=2)
         handle.write('\n')
     return plan
+
+
+def _load_base_allowlist(
+    base_tree: Dict[str, Tuple[str, str]],
+    base_blobs: Dict[str, bytes],
+    fixture_base: Optional[str],
+) -> List[Dict[str, Any]]:
+    """
+    @brief Load `.agent-boundary-allow.yaml` strictly from the Base revision.
+    @param base_tree Base tree map.
+    @param base_blobs Base blob map.
+    @param fixture_base Optional fixture base directory.
+    """
+    path = '.agent-boundary-allow.yaml'
+    if fixture_base is not None:
+        full = os.path.join(fixture_base, path)
+        if not os.path.isfile(full):
+            return []
+        text = open(full, encoding='utf-8').read()
+        return allowlist.load_allowlist(text)
+    if path not in base_tree:
+        return []
+    mode, sha = base_tree[path]
+    if mode.startswith('120'):
+        raise ValueError('allowlist must be a regular file, not a symlink')
+    data = base_blobs.get(sha)
+    if data is None:
+        raise ValueError('missing allowlist blob')
+    return allowlist.load_allowlist(data.decode('utf-8'))

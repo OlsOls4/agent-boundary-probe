@@ -106,7 +106,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     @param args Parsed CLI arguments.
     """
     try:
-        _result, code = verify.verify_from_paths(args.plan, args.base, args.head)
+        _result, code = verify.verify_from_paths(
+            args.plan,
+            args.base,
+            args.head,
+            out_dir=args.out,
+        )
         return code
     except BaseException as exc:
         print(f'::error::agent-boundary-verify failed: {exc}', flush=True)
@@ -143,6 +148,7 @@ def cmd_fixture(args: argparse.Namespace) -> int:
         os.path.join(plan_dir, 'plan.json'),
         os.path.join(base_dir, 'trace.json'),
         os.path.join(head_dir, 'trace.json'),
+        out_dir=os.path.join(out, 'verify'),
     )
     expected = args.expect
     if expected:
@@ -205,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument('--plan', required=True)
     p_ver.add_argument('--base', required=True)
     p_ver.add_argument('--head', required=True)
+    p_ver.add_argument('--out', default='.agent-boundary-verify')
     p_ver.set_defaults(func=cmd_verify)
 
     p_fix = sub.add_parser('fixture')

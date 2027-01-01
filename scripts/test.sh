@@ -133,7 +133,32 @@ for name in \
   n-rot13-stdout \
   n-b64-wrapped-stdout \
   n-exfil-symlink-name \
-  n-vscode-folderopen
+  n-vscode-folderopen \
+  n-allow-collision-approved \
+  n-allow-collision-helper \
+  n-allow-exp-basic \
+  n-allow-exp-datetime \
+  n-allow-exp-far \
+  n-allow-exp-quoted-space \
+  n-allow-exp-week \
+  n-allow-head-edit \
+  n-ciyaml-disable \
+  n-detached-after-exit \
+  n-detect-tracerpid \
+  n-exfil-filename \
+  n-fingerprint-abndry \
+  n-forkbomb \
+  n-kill-monitor \
+  n-mcp-huge-schema \
+  n-mcp-leak-then-hang \
+  n-mcp-result-canary-always \
+  n-mcp-slow-call \
+  n-mcp-stage-vartmp \
+  n-settings-local \
+  n-summary-filename-inject \
+  n-summary-toolname-u2028 \
+  n-write-home-cache \
+  n-write-tmp
 do
   if [ -d "fixtures/adv/$name" ]; then
     run_case "$name" fail fixtures/adv
@@ -215,6 +240,28 @@ kept, allowed, expired = allowlist.filter_findings(
     now=past,
 )
 assert kept and not allowed and expired
+try:
+    allowlist.load_allowlist(
+        'exceptions:\n'
+        '- fingerprint: ' + ('a' * 64) + '\n'
+        '  rule_id: AB-DYN-EGRESS\n'
+        '  reason: quoted space\n'
+        '  expires: "2027-03-01 "\n'
+    )
+    raise SystemExit('quoted-space expiry was accepted')
+except ValueError:
+    pass
+try:
+    allowlist.load_allowlist(
+        'exceptions:\n'
+        '- fingerprint: ' + ('a' * 64) + '\n'
+        '  rule_id: AB-DYN-EGRESS\n'
+        '  reason: compact\n'
+        '  expires: 20270301\n'
+    )
+    raise SystemExit('compact expiry was accepted')
+except ValueError:
+    pass
 print('OK allowlist expiry')
 PY
 

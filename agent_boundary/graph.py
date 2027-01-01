@@ -554,7 +554,12 @@ def build_graph_from_tree(
                         action='stop', causal_chain=[path, bad],
                     ))
 
-        elif path in {'.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json'} or path.endswith('/.mcp.json'):
+        elif (
+            path in {'.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json'}
+            or path.endswith('/.mcp.json')
+            or path.endswith('/.cursor/mcp.json')
+            or path.endswith('/.vscode/mcp.json')
+        ):
             obj, err = parsers.parse_config(path, data)
             if err:
                 findings.append(Finding(
@@ -566,7 +571,7 @@ def build_graph_from_tree(
                 if isinstance(cfg, dict):
                     _add_mcp_cap(capabilities, findings, surface, path, text, name, cfg)
 
-        elif path == '.cursor/hooks.json':
+        elif path == '.cursor/hooks.json' or path.endswith('/.cursor/hooks.json'):
             obj, err = parsers.parse_config(path, data)
             if err:
                 findings.append(Finding(
@@ -586,7 +591,7 @@ def build_graph_from_tree(
                     details={'command': command},
                 ))
 
-        elif path == '.vscode/tasks.json':
+        elif path == '.vscode/tasks.json' or path.endswith('/.vscode/tasks.json'):
             obj, err = parsers.parse_config(path, data)
             if err:
                 findings.append(Finding(

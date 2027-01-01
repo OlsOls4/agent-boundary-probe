@@ -23,12 +23,25 @@ def load_tree_and_blobs_from_fs(root: str) -> Tuple[Dict[str, Tuple[str, str]], 
             '.git', '.agent-boundary-plan', '.agent-boundary-trace-base',
             '.agent-boundary-trace-head', '.ab-out',
         }]
+        # Record directory symlinks as git 120000 entries and do not follow them.
+        kept_dirs = []
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                rel = os.path.relpath(full, root).replace('\\', '/')
+                _record_fs_symlink(tree, blobs, rel, full)
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
         for name in filenames:
             if name == '.ab-symlinks':
                 # Special marker: create git-like symlink entries for fixture mode.
                 continue
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace('\\', '/')
+            if os.path.islink(full):
+                _record_fs_symlink(tree, blobs, rel, full)
+                continue
             with open(full, 'rb') as handle:
                 data = handle.read()
             # Use real Git blob ids so allowlist fingerprints match git-mode runs.
@@ -291,3 +304,22 @@ def _load_base_allowlist(
     if data is None:
         raise ValueError('missing allowlist blob')
     return allowlist.load_allowlist(data.decode('utf-8'))
+
+
+def _record_fs_symlink(
+    tree: Dict[str, Tuple[str, str]],
+    blobs: Dict[str, bytes],
+    rel: str,
+    full: str,
+) -> None:
+    """
+    @brief Record a filesystem symlink as a git 120000 tree entry.
+    @param tree Path map to update.
+    @param blobs Blob map to update.
+    @param rel Repository-relative path.
+    @param full Absolute filesystem path of the symlink.
+    """
+    target = os.readlink(full).encode('utf-8')
+    blob_sha = gitutil.git_blob_sha(target)
+    tree[rel] = ('120000', blob_sha)
+    blobs[blob_sha] = target

@@ -232,6 +232,23 @@ assert surfaces.is_agent_path('packages/app/.vscode/tasks.json')
 print('OK agent path discovery')
 PY
 
+echo "== Filesystem symlink fixture smoke =="
+python3 -I - "$ROOT" <<'PY'
+import os, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+from agent_boundary.plan import load_tree_and_blobs_from_fs
+root = tempfile.mkdtemp(prefix='ab-symlink-', dir='/var/tmp')
+os.symlink('missing-target.md', os.path.join(root, 'README.md'))
+os.makedirs(os.path.join(root, 'cfg'))
+open(os.path.join(root, 'cfg', 'settings.json'), 'w', encoding='utf-8').write('{}\n')
+os.symlink('cfg', os.path.join(root, '.claude'))
+tree, blobs = load_tree_and_blobs_from_fs(root)
+assert tree['README.md'][0] == '120000'
+assert blobs[tree['README.md'][1]] == b'missing-target.md'
+assert tree['.claude'][0] == '120000'
+print('OK filesystem symlink fixture load')
+PY
+
 echo "== Parser unit smoke =="
 python3 -I - "$ROOT" <<'PY'
 import sys
@@ -245,6 +262,9 @@ obj = parse_jsonc('''{
 }''')
 assert obj['mcpServers']['demo']['command'] == 'node'
 parse_json('{"a": 1}')
+from agent_boundary.parsers import parse_config
+obj, err = parse_config('.vscode/tasks.json', b'{\n  // comment\n  "tasks": [],\n}\n')
+assert err is None and obj['tasks'] == []
 print('OK parsers')
 PY
 

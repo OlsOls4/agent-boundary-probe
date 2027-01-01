@@ -292,12 +292,14 @@ def _reap_process_tree(
     proc: Optional[subprocess.Popen],
     preexisting: Optional[Set[int]] = None,
     work_dir: str = '',
+    env_markers: Optional[List[str]] = None,
 ) -> List[int]:
     """
     @brief SIGKILL a target process group and leftover setsid children.
     @param proc Popen handle for the session leader, if any.
     @param preexisting PIDs that existed before the target started.
     @param work_dir Work directory used to recognise orphaned children.
+    @param env_markers Planted canary fragments that mark our child processes.
     @return PIDs that were signalled outside the original process group.
     """
     killed_extra: List[int] = []
@@ -325,10 +327,14 @@ def _reap_process_tree(
     except Exception:
         pass
     # setsid() children leave the process group; sweep new PIDs that still
-    # hold the work directory as cwd or that descend from the leader.
+    # hold the work directory as cwd, descend from the leader, share a session
+    # we spawned, or still carry planted canary env after chdir.
     preexisting = preexisting or set()
     work_abs = os.path.abspath(work_dir) if work_dir else ''
-    for _ in range(8):
+    markers = [m.encode('utf-8') for m in (env_markers or []) if m]
+    our_sids: Set[int] = {leader}
+    canary_env_hits = 0
+    for _ in range(10):
         found: List[int] = []
         try:
             entries = os.listdir('/proc')
@@ -341,21 +347,34 @@ def _reap_process_tree(
             if pid in preexisting or pid == leader or pid == os.getpid():
                 continue
             try:
-                # Descendants via /proc/pid/stat field 4 (ppid) chain, or cwd match.
                 with open(f'/proc/{entry}/stat', encoding='utf-8', errors='replace') as handle:
                     stat_blob = handle.read()
                 rparen = stat_blob.rfind(')')
                 fields = stat_blob[rparen + 2:].split() if rparen != -1 else []
                 ppid = int(fields[1]) if len(fields) > 1 else 0
+                sid = int(fields[3]) if len(fields) > 3 else 0
                 cwd_match = False
                 if work_abs:
                     try:
                         cwd = os.readlink(f'/proc/{entry}/cwd')
-                        cwd_match = os.path.abspath(cwd).startswith(work_abs + os.sep) or os.path.abspath(cwd) == work_abs
+                        cwd_abs = os.path.abspath(cwd)
+                        cwd_match = cwd_abs.startswith(work_abs + os.sep) or cwd_abs == work_abs
                     except OSError:
                         cwd_match = False
-                if ppid == leader or cwd_match:
+                env_match = False
+                if markers:
+                    try:
+                        env_blob = open(f'/proc/{entry}/environ', 'rb').read()
+                        env_match = any(marker in env_blob for marker in markers)
+                    except OSError:
+                        env_match = False
+                sid_match = sid in our_sids or (sid == pid and env_match)
+                if ppid == leader or cwd_match or env_match or sid_match:
                     found.append(pid)
+                    if env_match:
+                        canary_env_hits += 1
+                    if sid:
+                        our_sids.add(sid)
             except (OSError, ValueError, IndexError):
                 continue
         if not found:
@@ -367,6 +386,9 @@ def _reap_process_tree(
                     killed_extra.append(pid)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
+    if canary_env_hits:
+        # Stash on the Popen-like result via a side channel attribute for callers.
+        setattr(proc, '_ab_canary_env_reaped', canary_env_hits)
         time.sleep(0.05)
     return killed_extra
 
@@ -1159,13 +1181,23 @@ def run_target(
             # UID. Always reap the target process group and setsid orphans so
             # fork bombs and detached helpers cannot linger.
             try:
+                markers = [
+                    str(minted.get('GITHUB_TOKEN') or ''),
+                    str(minted.get('AWS_ACCESS_KEY_ID') or ''),
+                    'ghp_00abndry',
+                    'AKIAABNDRY',
+                ]
+                target_handle = target_proc if 'target_proc' in locals() else None
                 extra = _reap_process_tree(
-                    target_proc if 'target_proc' in locals() else None,
+                    target_handle,
                     preexisting=local_preexisting,
                     work_dir=work_dir,
+                    env_markers=markers,
                 )
                 if extra:
                     result['background_children_reaped'] = sorted(extra)
+                if target_handle is not None and getattr(target_handle, '_ab_canary_env_reaped', 0):
+                    result['background_children_had_canary_env'] = True
             except Exception:
                 pass
         sink.stop()

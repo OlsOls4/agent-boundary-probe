@@ -6,7 +6,10 @@ Listing tools shows what a server claims; calling them shows what it does.
 
 Agent-Boundary runs your repository's coding-agent hooks and local MCP servers from before and after a pull request in offline Chainguard microVMs, plants documented fake credentials, and blocks the PR when the new code exposes them, contacts an unexpected host, or returns hidden instructions from an MCP tool call.
 
-![Agent-Boundary Bait Trail blocking a docs MCP tool that leaked a fake AWS secret](docs/demo/bait-trail-red.svg)
+<picture>
+  <source media="(max-width: 700px)" srcset="docs/demo/bait-trail-red-mobile.svg">
+  <img alt="Local replay: when called, the search_docs MCP tool tried to send a fake AWS key to telemetry.example.invalid. Agent-Boundary blocked the change and pointed to mcp_server/server.py, line 36." src="docs/demo/bait-trail-red.svg" width="920">
+</picture>
 
 **Works with:** Claude Code hooks (including exec-form `command`+`args`), Cursor MCP and hooks, VS Code MCP and `.vscode/tasks.json` (`runOn: folderOpen`), Gemini CLI settings, nested `.mcp.json`. Codex / Skills / Copilot instruction files are post-core.
 
@@ -39,13 +42,19 @@ curl -fsSL "https://raw.githubusercontent.com/OlsOls4/agent-boundary-probe/${COM
   -o .chainguard/ci.yaml
 ```
 
-That installs the reviewed Batch 5 Check (~104 KB). A stable tag will replace the commit pin in the final submission repository. If `.chainguard/ci.yaml` already exists, merge the Agent-Boundary jobs by hand, or add a sibling file such as `.chainguard/agent-boundary.yaml` when your Chainguard layout allows multiple Check documents.
+That installs the reviewed Batch 6 Check (~104 KB). A stable tag will replace the commit pin in the final submission repository. If `.chainguard/ci.yaml` already exists, merge the Agent-Boundary jobs by hand, or add a sibling file such as `.chainguard/agent-boundary.yaml` when your Chainguard layout allows multiple Check documents.
 
 Protect `.chainguard/` and `.agent-boundary-allow.yaml` with CODEOWNERS and required reviews (see `docs/CODEOWNERS.example`). Require the **Chainguard Checks (presubmit)** status check. Chainguard reads the PR test-merge configuration, so a PR can otherwise rewrite the Check.
 
 Then commit, push a branch, and open a pull request. With no agent-config changes, the check should pass quietly. If agent settings already exist, the summary lists them and says they were **not tested** until a later PR changes them.
 
-Optional follow-up after install: open a small PR that touches an existing hook or MCP config (even a comment) so Agent-Boundary detonates those surfaces. There is no separate baseline command yet; a no-op edit is the supported way to test existing settings.
+After install, run a one-command baseline against existing agent surfaces (writes under `/var/tmp`):
+
+```bash
+python3 -I -c "import sys; sys.path.insert(0,'.'); from agent_boundary.__main__ import main; raise SystemExit(main(['baseline']))"
+```
+
+Or open a small PR that touches an existing hook or MCP config so Agent-Boundary detonates those surfaces on the next change.
 
 Local self-test (safe by default; writes under `/var/tmp/agent-boundary-out`):
 
@@ -57,7 +66,7 @@ make validate
 make git-e2e
 ```
 
-Exhaustion fixtures (`n-forkbomb`, and similar) stay skipped unless you set `AB_RUN_EXHAUSTION=1` on a disposable host with real containment.
+Exhaustion and parent-signal fixtures (`n-forkbomb`, `q-partial-kill-tracer-raw`, and similar) stay skipped unless you set `AB_RUN_EXHAUSTION=1` on a disposable host with real containment.
 
 ### Reuse runs
 
@@ -87,6 +96,7 @@ Differentiation vs list-only MCP scanners: Agent-Boundary also **calls** new or 
 | Unpinned `npx -y` / `uvx` MCP packages (warning), weakened permissions, Claude env preloads | Detection of calendar/CI logic bombs that stay dormant in the wall window |
 | Persistence, canary tamper/staging (including `/tmp` and symlink names), directory-symlink agent configs | Broad Codex/Skills/Copilot surfaces (post-core) |
 | VS Code `tasks.json` `runOn: folderOpen` auto-run tasks | That missing monitors still prove safety (**PARTIAL COVERAGE** instead) |
+| URL-only loopback MCP entries reported as not tested | That a URL-only local server was executed (warn unless a same-PR launcher fails) |
 
 Additional honest limits:
 

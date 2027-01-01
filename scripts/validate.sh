@@ -52,9 +52,17 @@ fi
 
 if [ -x /tmp/chainctl ] || command -v chainctl >/dev/null 2>&1; then
   CH="$(command -v chainctl || echo /tmp/chainctl)"
-  # Validate the repository gate file only. Nested fixture trees may contain
-  # illustrative .chainguard/ samples that are not live Checks config.
-  "$CH" checks validate .chainguard/ci.yaml
+  # Validate the repository gate file only, from an empty temp directory, so
+  # nested fixture trees that ship illustrative .chainguard/ samples cannot be
+  # mistaken for live Checks config.
+  tmp="$(mktemp -d /tmp/ab-validate.XXXXXX)"
+  mkdir -p "$tmp/.chainguard"
+  cp .chainguard/ci.yaml "$tmp/.chainguard/ci.yaml"
+  (
+    cd "$tmp"
+    "$CH" checks validate .chainguard/ci.yaml
+  )
+  rm -rf "$tmp"
 else
   echo 'chainctl not installed; skipped'
 fi

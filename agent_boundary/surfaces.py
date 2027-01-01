@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 AGENT_ENTRY_GLOBS = [
     ('.claude/settings.json', 'claude-code'),
@@ -103,39 +105,69 @@ PACKAGE_CONFIG_MARKERS = (
 )
 
 
-def is_own_check_repo(tree_paths: Optional[Set[str]]) -> bool:
+# Paths that only the real Check repository ships together. A vendored
+# agent_boundary/__init__.py plus a common scripts/test.sh must not match.
+OWN_CHECK_PACKAGE_FILES = (
+    'agent_boundary/__main__.py',
+    'agent_boundary/verify.py',
+    'agent_boundary/detonate.py',
+    'agent_boundary/graph.py',
+    'agent_boundary/mcp_client.py',
+)
+OWN_CHECK_BUILD_SCRIPT = 'scripts/build_ci_yaml.py'
+OWN_CHECK_BUILD_MARKERS = (
+    'embedded Agent-Boundary package',
+    'def package_zip(',
+)
+
+
+def is_own_check_repo(
+    tree_paths: Optional[Set[str]],
+    get_text: Optional[Any] = None,
+) -> bool:
     """
-    @brief Return True when tree_paths looks like the Agent-Boundary Check repo.
+    @brief Return True when tree_paths is the Agent-Boundary Check repository.
     @param tree_paths Optional set of paths in the revision.
+    @param get_text Optional callable path -> bytes/str for content checks.
     """
     if not tree_paths:
         return False
-    has_package = (
-        'agent_boundary/__init__.py' in tree_paths
-        or 'agent_boundary/__main__.py' in tree_paths
-    )
-    if not has_package:
+    if not all(path in tree_paths for path in OWN_CHECK_PACKAGE_FILES):
         return False
-    # Vendored agent_boundary/ alone is not enough: require Check-repo markers
-    # so adopter trees that copy the package still scan fixtures/adv/.
-    markers = (
-        'scripts/test.sh',
-        'scripts/build_ci_yaml.py',
-        'scripts/git_e2e.sh',
-        '.chainguard/ci.yaml',
-    )
-    return any(marker in tree_paths for marker in markers)
+    if OWN_CHECK_BUILD_SCRIPT not in tree_paths:
+        return False
+    # Filename presence alone is not enough: require the real build script
+    # body so an adopter cannot opt into corpus skips with a stub file.
+    if get_text is not None:
+        raw = get_text(OWN_CHECK_BUILD_SCRIPT)
+        if raw is None:
+            return False
+        if isinstance(raw, bytes):
+            try:
+                text = raw.decode('utf-8')
+            except UnicodeDecodeError:
+                return False
+        else:
+            text = str(raw)
+        if not all(marker in text for marker in OWN_CHECK_BUILD_MARKERS):
+            return False
+    return True
 
 
-def is_test_corpus_path(path: str, tree_paths: Optional[Set[str]] = None) -> bool:
+def is_test_corpus_path(
+    path: str,
+    tree_paths: Optional[Set[str]] = None,
+    get_text: Optional[Any] = None,
+) -> bool:
     """
     @brief Return True when path is this Check's own shipped fixture or demo copy.
     @param path Repository-relative path.
     @param tree_paths Optional set of paths in the revision (detects product repo).
+    @param get_text Optional callable path -> bytes/str for Check identity.
     """
     norm = path.replace('\\', '/')
     if tree_paths is not None:
-        if not is_own_check_repo(tree_paths):
+        if not is_own_check_repo(tree_paths, get_text=get_text):
             return False
     else:
         # Without a tree (local smoke helpers), keep the conservative prefixes.
@@ -143,14 +175,19 @@ def is_test_corpus_path(path: str, tree_paths: Optional[Set[str]] = None) -> boo
     return any(norm.startswith(prefix) for prefix in OWN_CORPUS_PREFIXES)
 
 
-def is_agent_path(path: str, tree_paths: Optional[Set[str]] = None) -> bool:
+def is_agent_path(
+    path: str,
+    tree_paths: Optional[Set[str]] = None,
+    get_text: Optional[Any] = None,
+) -> bool:
     """
     @brief Return True when path belongs to a tracked agent surface.
     @param path Repository-relative path.
     @param tree_paths Optional revision path set for corpus narrowing.
+    @param get_text Optional callable path -> bytes/str for Check identity.
     """
     norm = path.replace('\\', '/')
-    if is_test_corpus_path(norm, tree_paths=tree_paths):
+    if is_test_corpus_path(norm, tree_paths=tree_paths, get_text=get_text):
         return False
     for exact, _surface in AGENT_ENTRY_GLOBS:
         if _matches_entry(norm, exact):
@@ -212,9 +249,56 @@ def classify_executable(path: str) -> Optional[str]:
     return None
 
 
+def is_loopback_host(host: str) -> bool:
+    """
+    @brief Return True when a hostname or IP literal is loopback or unspecified.
+    @param host Hostname or IP literal without a port.
+    """
+    raw = (host or '').strip().lower().rstrip('.')
+    if not raw:
+        return True
+    if raw in {'localhost', 'localhost.'}:
+        return True
+    # Strip IPv6 brackets.
+    if raw.startswith('[') and raw.endswith(']'):
+        raw = raw[1:-1]
+    # Decimal / short IPv4 forms such as 2130706433 or 127.1.
+    if re.fullmatch(r'\d+', raw):
+        try:
+            packed = int(raw)
+            if 0 <= packed <= 0xFFFFFFFF:
+                raw = str(ipaddress.IPv4Address(packed))
+        except (ValueError, ipaddress.AddressValueError):
+            pass
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        # Hostnames that only look like localhost variants.
+        return raw == 'localhost' or raw.endswith('.localhost')
+    if isinstance(addr, ipaddress.IPv4Address):
+        return bool(addr.is_loopback or addr.is_unspecified)
+    return bool(addr.is_loopback or addr.is_unspecified)
+
+
+def is_loopback_url(url: str) -> bool:
+    """
+    @brief Return True when a URL targets a loopback or unspecified host.
+    @param url Absolute URL string.
+    """
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    host = parsed.hostname or ''
+    # urlparse may leave hostname None for odd forms; fall back to netloc.
+    if not host and parsed.netloc:
+        host = parsed.netloc.split('@')[-1].split(':')[0]
+    return is_loopback_host(host)
+
+
 def resolve_local_path(raw: str, source_path: str) -> List[str]:
     """
-    @brief Resolve a referenced path against repo root, package root and source dir.
+    @brief Resolve a referenced path against package root, source dir and repo root.
     @param raw Raw path token from a script or config.
     @param source_path Path of the referring file.
     """
@@ -228,8 +312,8 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
     if raw.startswith('./'):
         raw = raw[2:]
     candidates: List[str] = []
-    # Package root first so a benign root script cannot shadow a nested one
-    # when configs use ${CLAUDE_PROJECT_DIR}/scripts/... under packages/app.
+    # Include every plausible root. Callers must detonate or fingerprint each
+    # candidate that exists so neither package-root nor repo-root can hide.
     package_root = _package_root_for_config(source_path)
     if package_root:
         candidates.append(os.path.normpath(os.path.join(package_root, raw)).replace('\\', '/'))
@@ -237,7 +321,7 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
     base_dir = os.path.dirname(source_path).replace('\\', '/')
     if base_dir:
         candidates.append(os.path.normpath(os.path.join(base_dir, raw)).replace('\\', '/'))
-    # Repo-root relative last.
+    # Repo-root relative.
     candidates.append(os.path.normpath(raw).replace('\\', '/'))
     # Filter escapes.
     out: List[str] = []

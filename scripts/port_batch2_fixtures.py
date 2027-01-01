@@ -288,11 +288,15 @@ def _capture_egress_fingerprint(fixture: Path) -> str:
     import shutil
     os.environ['AB_LOCAL'] = '1'
     from agent_boundary.__main__ import main
-    out = fixture / '.ab-out-seed'
+    # Keep seed outs outside the fixture tree; in-repo --out paths are redirected.
+    out = Path('/var/tmp/agent-boundary-out') / 'fp-allowlist-seed'
     if out.exists():
         shutil.rmtree(out)
-    main(['fixture', str(fixture), '--out', str(out)])
-    verify = json.loads((out / 'verify' / 'verify.json').read_text(encoding='utf-8'))
+    code = main(['fixture', str(fixture), '--out', str(out)])
+    verify_path = out / 'verify' / 'verify.json'
+    if not verify_path.is_file():
+        raise RuntimeError(f'fingerprint capture missing verify.json (exit {code}) at {verify_path}')
+    verify = json.loads(verify_path.read_text(encoding='utf-8'))
     for finding in verify.get('findings') or []:
         if finding.get('rule_id') == 'AB-DYN-EGRESS' and finding.get('allowlist_fingerprint'):
             return str(finding['allowlist_fingerprint'])

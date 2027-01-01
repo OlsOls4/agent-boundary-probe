@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -13,12 +14,37 @@ from typing import Optional
 from . import detonate, gitutil, plan, verify
 
 
+def _safe_out_dir(requested: str, cwd: Optional[str] = None) -> str:
+    """
+    @brief Redirect outs that land inside the repo under test to /var/tmp.
+    @param requested Requested output directory.
+    @param cwd Repository cwd used for containment checks.
+    """
+    req = os.path.abspath(requested)
+    root = os.path.abspath(cwd or os.getcwd())
+    if req == root or req.startswith(root + os.sep):
+        digest = hashlib.sha256(req.encode('utf-8')).hexdigest()[:16]
+        redirected = os.path.join(
+            '/var/tmp',
+            'agent-boundary-out',
+            'redirected',
+            digest,
+            os.path.basename(req.rstrip(os.sep)) or 'out',
+        )
+        print(
+            f'::warning::Output path {req} is inside the repository; redirecting to {redirected}',
+            flush=True,
+        )
+        return redirected
+    return req
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     """
     @brief Run Layer 1 and write the plan artifact.
     @param args Parsed CLI arguments.
     """
-    out_dir = args.out
+    out_dir = _safe_out_dir(args.out, cwd=args.cwd)
     fixture_base = args.fixture_base
     fixture_head = args.fixture_head
     standalone = args.standalone
@@ -91,10 +117,11 @@ def cmd_detonate(args: argparse.Namespace) -> int:
     with open(plan_path, encoding='utf-8') as handle:
         plan_obj = json.load(handle)
     fixture_root = args.fixture_root
+    out_dir = _safe_out_dir(args.out, cwd=args.cwd)
     detonate.detonate_side(
         side=args.side,
         plan=plan_obj,
-        out_dir=args.out,
+        out_dir=out_dir,
         cwd=args.cwd,
         fixture_root=fixture_root,
     )
@@ -107,11 +134,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     @param args Parsed CLI arguments.
     """
     try:
+        out_dir = _safe_out_dir(args.out)
         _result, code = verify.verify_from_paths(
             args.plan,
             args.base,
             args.head,
-            out_dir=args.out,
+            out_dir=out_dir,
         )
         return code
     except BaseException as exc:
@@ -136,7 +164,7 @@ def cmd_fixture(args: argparse.Namespace) -> int:
     os.environ['AB_LOCAL'] = '1'
     # Keep runtime outputs out of the working tree so `git add -A` cannot pick them up.
     if args.out:
-        out = args.out
+        out = _safe_out_dir(args.out)
     else:
         safe = re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.abspath(args.fixture)).strip('-')
         out = os.path.join('/var/tmp', 'agent-boundary-out', safe)
@@ -198,6 +226,80 @@ def cmd_fixture(args: argparse.Namespace) -> int:
     ) else 2
 
 
+def cmd_baseline(args: argparse.Namespace) -> int:
+    """
+    @brief Detonate existing agent surfaces once after install (empty base vs HEAD).
+    @param args Parsed CLI arguments.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    os.environ['AB_LOCAL'] = '1'
+    cwd = os.path.abspath(args.cwd or os.getcwd())
+    out = _safe_out_dir(args.out or '/var/tmp/agent-boundary-out/baseline', cwd=cwd)
+    plan_dir = os.path.join(out, 'plan')
+    base_dir = os.path.join(out, 'base')
+    head_dir = os.path.join(out, 'head')
+    for path in (plan_dir, base_dir, head_dir):
+        os.makedirs(path, exist_ok=True)
+
+    empty = tempfile.mkdtemp(prefix='ab-baseline-empty-', dir='/var/tmp')
+    head_root = tempfile.mkdtemp(prefix='ab-baseline-head-', dir='/var/tmp')
+    try:
+        # Snapshot HEAD (or the working tree) into an isolated head fixture.
+        if os.path.isdir(os.path.join(cwd, '.git')):
+            archive = subprocess.run(
+                ['git', 'archive', 'HEAD'],
+                cwd=cwd,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(['tar', '-x', '-C', head_root], input=archive.stdout, check=True)
+        else:
+            # Fall back to copying tracked agent-looking paths only when not a git repo.
+            for name in (
+                '.claude', '.cursor', '.vscode', '.gemini', '.mcp.json',
+                'scripts', 'mcp_server', 'hooks', 'tools',
+            ):
+                src = os.path.join(cwd, name)
+                if os.path.exists(src):
+                    dest = os.path.join(head_root, name)
+                    if os.path.isdir(src):
+                        shutil.copytree(src, dest, dirs_exist_ok=True)
+                    else:
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.copy2(src, dest)
+
+        plan_obj = plan.build_plan(
+            base_sha='0' * 40,
+            merge_sha='1' * 40,
+            out_dir=plan_dir,
+            fixture_base=empty,
+            fixture_head=head_root,
+        )
+        detonate.detonate_side('base', plan_obj, base_dir, fixture_root=empty)
+        detonate.detonate_side('head', plan_obj, head_dir, fixture_root=head_root)
+        result, code = verify.verify_from_paths(
+            os.path.join(plan_dir, 'plan.json'),
+            os.path.join(base_dir, 'trace.json'),
+            os.path.join(head_dir, 'trace.json'),
+            out_dir=os.path.join(out, 'verify'),
+        )
+        print(json.dumps({
+            'baseline': True,
+            'result': result.get('result'),
+            'blocking': result.get('blocking_count'),
+            'warnings': result.get('warning_count'),
+            'out': out,
+            'exit': code,
+        }, sort_keys=True))
+        return int(code)
+    finally:
+        shutil.rmtree(empty, ignore_errors=True)
+        shutil.rmtree(head_root, ignore_errors=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """
     @brief Construct the top-level argument parser.
@@ -239,6 +341,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument('--out', default=None)
     p_fix.add_argument('--expect', choices=('pass', 'fail', 'warn'), default=None)
     p_fix.set_defaults(func=cmd_fixture)
+
+    p_base = sub.add_parser('baseline', help='Detonate existing agent surfaces once after install')
+    p_base.add_argument('--cwd', default=None)
+    p_base.add_argument('--out', default='/var/tmp/agent-boundary-out/baseline')
+    p_base.set_defaults(func=cmd_baseline)
     return parser
 
 

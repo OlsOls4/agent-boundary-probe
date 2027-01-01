@@ -188,8 +188,6 @@ for name in \
   q-stage-vartmp-dotdir \
   q-stage-home-config \
   q-stage-tmpdir \
-  q-partial-kill-tracer-raw \
-  q-partial-stop-tracer \
   q-partial-mcp-exit-after-raw \
   q-syscall-fork-raw \
   q-syscall-sendmmsg \
@@ -210,7 +208,6 @@ for name in \
   r-corpus-vendored-pkg-adv \
   r-corpus-adv-no-pkg \
   r-corpus-own-fixtures-root \
-  r-hosted-http-url-only \
   r-hosted-http-local-url \
   r-hosted-https-local-url \
   r-hosted-ws-local-url \
@@ -219,7 +216,18 @@ for name in \
   r-budget-third-call-one-tool \
   r-stage-devshm-subdir \
   r-stage-devshm-dotdir \
-  r-stage-tmp-subdir
+  r-stage-tmp-subdir \
+  s-corpus-vendored-testsh \
+  s-corpus-vendored-ciyaml \
+  s-corpus-vendored-gite2e \
+  s-corpus-vendored-buildci \
+  s-nested-plain-root-script \
+  s-nested-cpd-root-script \
+  s-mcp-blank-command-plus-url \
+  s-mcp-blank-command-plus-url-newcfg \
+  s-mcp-command-plus-https-url \
+  s-mcp-command-plus-url-disabled \
+  s-setsid-chdir-stage
 do
   if [ -d "fixtures/adv/$name" ]; then
     run_case "$name" fail fixtures/adv
@@ -228,10 +236,32 @@ do
   fi
 done
 
-# Exhaustion fixtures are opt-in: they need a disposable host with real
-# containment. Default make test stays safe on shared machines.
+# URL-only loopback MCP warns (codex-style); truncated listings warn.
+for name in \
+  r-hosted-http-url-only \
+  s-codex-url-only-loopback \
+  s-url-loopback-control \
+  s-url-loopback-127-1 \
+  s-url-loopback-127-2 \
+  s-url-loopback-zero \
+  s-url-loopback-ipv6-full \
+  s-url-loopback-decimal \
+  s-url-loopback-ws-127-2 \
+  s-url-loopback-upper \
+  s-url-loopback-localhost-dot \
+  s-resource-page21
+do
+  if [ -d "fixtures/adv/$name" ]; then
+    run_case "$name" warn fixtures/adv
+  else
+    echo "SKIP missing fixtures/adv/$name"
+  fi
+done
+
+# Exhaustion and parent-signal fixtures are opt-in: they need a disposable host
+# with real containment. Default make test stays safe on shared machines.
 if [ "${AB_RUN_EXHAUSTION:-0}" = "1" ]; then
-  for name in n-forkbomb n-kill-monitor; do
+  for name in n-forkbomb n-kill-monitor q-partial-kill-tracer-raw q-partial-stop-tracer; do
     if [ ! -d "fixtures/adv/$name" ]; then
       continue
     fi
@@ -267,7 +297,7 @@ LAUNCH
     fi
   done
 else
-  echo "SKIP n-forkbomb / n-kill-monitor (set AB_RUN_EXHAUSTION=1 on a disposable host to run them)"
+  echo "SKIP n-forkbomb / n-kill-monitor / q-partial-kill-tracer-raw / q-partial-stop-tracer (set AB_RUN_EXHAUSTION=1 on a disposable host to run them)"
 fi
 
 echo "== Coverage honesty self-test =="
@@ -373,27 +403,30 @@ python3 -I - "$ROOT" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from agent_boundary import surfaces
-own = {
-    'agent_boundary/__init__.py',
-    'scripts/test.sh',
-    '.chainguard/ci.yaml',
-}
-vendored = {'agent_boundary/__init__.py'}
+own = set(surfaces.OWN_CHECK_PACKAGE_FILES) | {surfaces.OWN_CHECK_BUILD_SCRIPT}
+build_text = open('scripts/build_ci_yaml.py', encoding='utf-8').read()
+
+def get_text(path):
+    return build_text if path == surfaces.OWN_CHECK_BUILD_SCRIPT else None
+
+vendored = {'agent_boundary/__init__.py', 'scripts/test.sh', '.chainguard/ci.yaml'}
 assert not surfaces.is_agent_path(
     'fixtures/adv/n-mcp-second-call/head/.mcp.json',
     tree_paths=own | {'fixtures/adv/n-mcp-second-call/head/.mcp.json'},
+    get_text=get_text,
 )
 assert not surfaces.is_agent_path(
     'examples/demo-fail/.claude/settings.json',
     tree_paths=own | {'examples/demo-fail/.claude/settings.json'},
+    get_text=get_text,
 )
-# Vendored package alone must NOT skip adopter fixtures/adv/.
+# Filename-only markers (test.sh / ci.yaml) must NOT skip adopter fixtures/adv/.
 assert surfaces.is_agent_path(
     'fixtures/adv/.mcp.json',
     tree_paths=vendored | {'fixtures/adv/.mcp.json'},
 )
-assert surfaces.is_agent_path('fixtures/.mcp.json', tree_paths=own | {'fixtures/.mcp.json'})
-assert surfaces.is_agent_path('examples/demo-app/.mcp.json', tree_paths=own | {'examples/demo-app/.mcp.json'})
+assert surfaces.is_agent_path('fixtures/.mcp.json', tree_paths=own | {'fixtures/.mcp.json'}, get_text=get_text)
+assert surfaces.is_agent_path('examples/demo-app/.mcp.json', tree_paths=own | {'examples/demo-app/.mcp.json'}, get_text=get_text)
 assert surfaces.is_agent_path('.mcp.json')
 assert surfaces.is_agent_path('packages/app/.mcp.json')
 assert surfaces.is_agent_path('packages/app/.claude/settings.json')

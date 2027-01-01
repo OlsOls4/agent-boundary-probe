@@ -575,7 +575,17 @@ def build_graph_from_tree(
     tree_blob_index = {p: sha for p, (_m, sha) in logical.items()}
 
     tree_paths = set(logical) | set(tree)
-    agent_paths = sorted(p for p in logical if surfaces.is_agent_path(p, tree_paths=tree_paths))
+
+    def _get_text(path: str) -> Optional[bytes]:
+        meta = logical.get(path) or tree.get(path)
+        if not meta:
+            return None
+        return blobs.get(meta[1])
+
+    agent_paths = sorted(
+        p for p in logical
+        if surfaces.is_agent_path(p, tree_paths=tree_paths, get_text=_get_text)
+    )
     files_considered.extend(agent_paths)
 
     for path in agent_paths:
@@ -799,13 +809,15 @@ def build_graph_from_tree(
             target = cap.normalized_target
             if surfaces.looks_inline_command(cap.details.get('command') or target):
                 continue
-            # Try repo-root and source-dir resolutions.
+            # Enqueue every resolution candidate that exists so a nested
+            # package-root hit cannot hide a changed repo-root script.
             candidates = surfaces.resolve_local_path(target, cap.source_path) or [target]
+            found_any = False
             for cand in candidates:
                 if cand in logical:
+                    found_any = True
                     queue.append((cand, 0, [cap.source_path, cap.trigger_class, cand]))
-                    break
-            else:
+            if not found_any:
                 findings.append(Finding(
                     rule_id='AB-HOOK-UNRESOLVED', severity='warning', blocking=False,
                     file=cap.source_path, line=cap.source_line,
@@ -898,24 +910,20 @@ def build_graph_from_tree(
         if cap.capability_type == 'auto-hook':
             command = cap.details.get('command') or cap.normalized_target
             inline = surfaces.looks_inline_command(command) or cap.normalized_target not in logical
-            if inline and not cap.normalized_target.startswith('__prompt__:'):
-                # Still treat path-normalized targets that exist as files as non-inline.
-                candidates = surfaces.resolve_local_path(cap.normalized_target, cap.source_path)
-                file_hit = next((c for c in candidates if c in logical), None)
-                if file_hit:
-                    inline = False
-                    target_path = file_hit
-                else:
-                    target_path = f'__inline__:{cap.trigger_class}:{abs(hash(command)) % (10**8)}'
-            else:
-                candidates = surfaces.resolve_local_path(cap.normalized_target, cap.source_path)
-                target_path = next((c for c in candidates if c in logical), cap.normalized_target)
+            candidates = surfaces.resolve_local_path(cap.normalized_target, cap.source_path) or []
+            existing = [c for c in candidates if c in logical]
             argv = cap.details.get('argv') if isinstance(cap.details.get('argv'), list) else None
             extra_closure = [
                 str(p) for p in (cap.details.get('extra_closure') or [])
                 if isinstance(p, str) and p in logical
             ]
-            if inline:
+            if inline and not cap.normalized_target.startswith('__prompt__:'):
+                if existing:
+                    inline = False
+                else:
+                    existing = []
+            if inline and not existing:
+                target_path = f'__inline__:{cap.trigger_class}:{abs(hash(command)) % (10**8)}'
                 closure = [cap.source_path] + [p for p in extra_closure if p != cap.source_path]
                 item = {
                     'id': f'hook:{cap.trigger_class}:{target_path}',
@@ -935,13 +943,30 @@ def build_graph_from_tree(
                 if cap.details.get('cwd'):
                     item['cwd'] = str(cap.details.get('cwd'))
                 targets.append(item)
-            elif target_path in logical:
-                closure = _closure_walk(target_path, logical, blobs, findings, [cap.source_path, cap.trigger_class])
+                continue
+            # Detonate and fingerprint every existing resolution candidate.
+            for target_path in existing or [cap.normalized_target]:
+                if target_path not in logical:
+                    continue
+                closure = _closure_walk(
+                    target_path, logical, blobs, findings, [cap.source_path, cap.trigger_class],
+                )
                 for extra in extra_closure:
                     if extra not in closure:
                         closure.append(extra)
-                # Fingerprint uses script + closure blob shas so script-only edits re-run.
                 fps = [tree_blob_index.get(p, '') for p in closure]
+                item_argv = None
+                if argv:
+                    # Bind CLAUDE_PROJECT_DIR args to this concrete candidate so
+                    # package-root and repo-root scripts each run for real.
+                    rewritten: List[str] = []
+                    for arg in argv:
+                        text = str(arg)
+                        if '${CLAUDE_PROJECT_DIR}' in text or '$CLAUDE_PROJECT_DIR' in text:
+                            rewritten.append(target_path)
+                        else:
+                            rewritten.append(text)
+                    item_argv = rewritten
                 item = {
                     'id': f'hook:{cap.trigger_class}:{target_path}',
                     'kind': 'hook',
@@ -955,7 +980,9 @@ def build_graph_from_tree(
                     'closure': closure,
                     'blob_fingerprint': '|'.join(fps),
                 }
-                if argv:
+                if item_argv is not None:
+                    item['argv'] = item_argv
+                elif argv:
                     item['argv'] = [str(a) for a in argv]
                 if cap.details.get('cwd'):
                     item['cwd'] = str(cap.details.get('cwd'))
@@ -1051,6 +1078,16 @@ def _add_mcp_cap(
     # When both command and url are present, prefer the local command server so
     # a loopback url field cannot dodge detonation.
     has_command = isinstance(command, str) and bool(command.strip())
+    inferred_command = ''
+    if not has_command and isinstance(args, list) and args:
+        # Blank/whitespace command with script-like args is still a local server
+        # (for example "command": "   ", "args": ["-I", "mcp_server/server.py"]).
+        joined_args = ' '.join(str(a) for a in args)
+        if re.search(r'(^|[\s/])[\w.-]+\.(py|js|mjs|cjs|ts)\b', joined_args) or any(
+            str(a).endswith(('.py', '.js', '.mjs', '.cjs', '.ts')) for a in args
+        ):
+            has_command = True
+            inferred_command = 'python3'
     if (
         not has_command
         and isinstance(url, str)
@@ -1068,7 +1105,7 @@ def _add_mcp_cap(
         return
     argv: List[str] = []
     if has_command:
-        argv.append(str(command).strip())
+        argv.append((str(command).strip() if isinstance(command, str) and command.strip() else inferred_command) or 'python3')
     if isinstance(args, list):
         argv.extend(str(a) for a in args)
     joined = ' '.join(argv)
@@ -1133,16 +1170,31 @@ def diff_graphs(base: GraphResult, head: GraphResult) -> List[Finding]:
             continue
         if cap.capability_type == 'hosted-mcp':
             url = str((cap.details or {}).get('url') or '')
-            local_url = bool(re.search(r'(127\.0\.0\.1|localhost|\[::1\])', url, re.I))
+            local_url = surfaces.is_loopback_url(url)
             if local_url:
+                # URL-only loopback MCP is not started by the client. Warn, and
+                # escalate later only when a same-PR launcher fails detonation.
                 findings.append(Finding(
-                    rule_id='AB-DYN-PARTIAL', severity='error', blocking=True,
+                    rule_id='AB-MCP-LOCAL-URL', severity='warning', blocking=False,
                     file=cap.source_path, line=cap.source_line,
                     message=(
-                        f'PARTIAL COVERAGE: URL-only local MCP was not detonated '
+                        f'URL-only local MCP was not started or called '
                         f'(no command launcher): {cap.normalized_target}'
                     ),
-                    action='stop',
+                    action='report',
+                    details={
+                        'allowlistable': True,
+                        'normalized_target': cap.normalized_target,
+                        'url': url,
+                        'remediation_remove': (
+                            'Add a `command` launcher for this local MCP server, '
+                            'or approve an exception on the base branch if a separate '
+                            'process starts it outside this repository.'
+                        ),
+                        'remediation_preserve': (
+                            'Keep the connection metadata for the locally started service.'
+                        ),
+                    },
                 ))
             else:
                 findings.append(Finding(
@@ -1150,6 +1202,15 @@ def diff_graphs(base: GraphResult, head: GraphResult) -> List[Finding]:
                     file=cap.source_path, line=cap.source_line,
                     message=f'Added or changed hosted MCP: {cap.normalized_target}',
                     action='report',
+                    details={
+                        'allowlistable': True,
+                        'normalized_target': cap.normalized_target,
+                        'remediation_remove': (
+                            'Document why this remote MCP endpoint is required, or approve '
+                            'an exception on the base branch with an expiry date.'
+                        ),
+                        'remediation_preserve': 'Keep intentional remote MCP integrations.',
+                    },
                 ))
         elif cap.capability_type == 'local-mcp' and not cap.details.get('pinned', True):
             findings.append(Finding(

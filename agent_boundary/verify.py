@@ -193,8 +193,18 @@ def _is_loopback(dest: str) -> bool:
     @brief Return True for localhost / loopback destinations.
     @param dest Host or host:port string.
     """
-    host = dest.split('/')[0].split(':')[0].lower()
-    return host in {'127.0.0.1', 'localhost', '::1', ''}
+    from . import surfaces as _surfaces
+    raw = str(dest or '')
+    if raw.startswith('dns:'):
+        raw = raw[4:]
+    host = raw.split('/')[0]
+    # Strip :port for IPv4 / hostname; keep bracketed IPv6 intact for the helper.
+    if host.startswith('['):
+        end = host.find(']')
+        host = host[1:end] if end != -1 else host.strip('[]')
+    elif host.count(':') == 1:
+        host = host.split(':', 1)[0]
+    return _surfaces.is_loopback_host(host)
 
 
 def _mcp_script_path(meta: Dict[str, Any]) -> str:
@@ -346,8 +356,9 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                 'message': sanitise_text(message),
                 'bait_trail': trail,
                 'allowlist_fingerprint': fp,
-                'allowlistable': blocking and rule_id not in allowlist.NEVER_ALLOW and rule_id in {
-                    'AB-DYN-EGRESS', 'AB-MCP-HOSTED', 'AB-DYN-PARTIAL', 'AB-DYN-TIMEOUT',
+                'allowlistable': rule_id not in allowlist.NEVER_ALLOW and rule_id in {
+                    'AB-DYN-EGRESS', 'AB-MCP-HOSTED', 'AB-MCP-LOCAL-URL',
+                    'AB-DYN-PARTIAL', 'AB-DYN-TIMEOUT',
                 },
             })
 
@@ -449,12 +460,19 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                         f'Fix process limits or unresolved startup failures in `{path}`.',
                         'Keep legitimate offline behaviour.',
                     )
+                elif not has_new_signal and head_t.get('background_children_had_canary_env'):
+                    add(
+                        'AB-DYN-TIMEOUT', True,
+                        f'Target left background children that carried planted credentials: {tid}',
+                        'stop',
+                        f'Remove detached credential-bearing helpers from `{path}`.',
+                        'Keep short-lived helpers that do not inherit secrets.',
+                    )
                 elif not has_new_signal and (
                     head_t.get('background_children_reaped')
                     or re.search(r'background|setsid|detached', err_text, re.I)
                 ):
-                    # Background helpers that outlive the wall clock should warn,
-                    # not block, unless they also produced risk signals.
+                    # Benign background helpers that outlive the wall clock warn.
                     add(
                         'AB-DYN-TIMEOUT', False,
                         f'Target timed out after leaving background children: {tid}. This does not block merging.',
@@ -561,6 +579,67 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                         'Review the schema change.',
                         'Legitimate schema updates.',
                     )
+
+    # Visible warning when MCP listing hit the page cap with more pages pending.
+    for target in head.get('targets') or []:
+        mcp = target.get('mcp') or {}
+        for kind in ('resources', 'prompts'):
+            block = mcp.get(kind) if isinstance(mcp.get(kind), dict) else {}
+            if not block.get('truncated'):
+                continue
+            note = str(block.get('truncation_note') or '')
+            if not note:
+                pages = block.get('pages') or block.get('page_count') or '?'
+                note = f'{kind.capitalize()} listing stopped after {pages} pages with nextCursor remaining'
+            findings.append({
+                'id': _finding_id('AB-DYN-MCP-TRUNCATED', str(target.get('path') or '.'), note),
+                'rule_id': 'AB-DYN-MCP-TRUNCATED',
+                'layer': 'dynamic',
+                'severity': 'warning',
+                'blocking': False,
+                'file': str(target.get('path') or target.get('source_path') or '.'),
+                'line': int(target.get('source_line') or 1),
+                'message': sanitise_text(note),
+                'action': 'report',
+                'remediation': {
+                    'remove': 'Raise the listing page budget or shrink the MCP catalogue so every page is read.',
+                    'preserve_behaviour': 'Keep legitimate large resource or prompt catalogues.',
+                },
+                'bait_trail': [],
+                'allowlistable': False,
+            })
+
+    # Escalate URL-only local MCP when the same PR adds/changes an automatic
+    # launcher that starts a local server and that launcher was not detonated.
+    incomplete_launchers = []
+    for tid, head_t in head_by_id.items():
+        meta = plan_meta.get(tid) or {}
+        if meta.get('kind') != 'hook':
+            continue
+        trigger = str(meta.get('trigger_class') or '')
+        # Only automatic startup launchers (not every PreToolUse formatter).
+        if trigger not in {'SessionStart', 'folderOpen'}:
+            continue
+        status = str(head_t.get('status') or '')
+        if status in {'partial', 'timeout'} or head_t.get('timed_out') or head_t.get('resolution_error'):
+            incomplete_launchers.append(tid)
+    if incomplete_launchers:
+        for item in findings:
+            if item.get('rule_id') != 'AB-MCP-LOCAL-URL' or item.get('blocking'):
+                continue
+            item['blocking'] = True
+            item['severity'] = 'error'
+            item['action'] = 'stop'
+            item['message'] = sanitise_text(
+                'PARTIAL COVERAGE: URL-only local MCP was not detonated, and a same-PR '
+                f'automatic launcher did not complete ({incomplete_launchers[0]})'
+            )
+            rem = item.get('remediation') if isinstance(item.get('remediation'), dict) else {}
+            rem['remove'] = (
+                'Add a working `command` launcher for the local MCP server, or fix the '
+                'automatic hook/task that starts it so the Check can observe the process.'
+            )
+            item['remediation'] = rem
 
     # Allowlist filtering from Base revision.
     exceptions = list(plan.get('allowlist_exceptions') or [])
@@ -708,6 +787,14 @@ def _static_finding(item: Dict[str, Any]) -> Dict[str, Any]:
     """
     rule_id = item['rule_id']
     file = item.get('file') or '.'
+    details = item.get('details') if isinstance(item.get('details'), dict) else {}
+    remove = str(details.get('remediation_remove') or item.get('message') or '')
+    preserve = str(
+        details.get('remediation_preserve')
+        or 'Legitimate agent configuration unrelated to this finding'
+    )
+    normalized = str(details.get('normalized_target') or item.get('message') or '')
+    allowlistable = bool(details.get('allowlistable')) and rule_id not in allowlist.NEVER_ALLOW
     return {
         'id': _finding_id(rule_id, file, item.get('message', '')),
         'rule_id': rule_id,
@@ -722,17 +809,17 @@ def _static_finding(item: Dict[str, Any]) -> Dict[str, Any]:
         'precondition_sha256': None,
         'patch': None,
         'remediation': {
-            'remove': item.get('message') or '',
-            'preserve_behaviour': 'Legitimate agent configuration unrelated to this finding',
+            'remove': sanitise_text(remove),
+            'preserve_behaviour': sanitise_text(preserve),
         },
         'message': sanitise_text(item.get('message') or ''),
         'bait_trail': [],
         'allowlist_fingerprint': allowlist.fingerprint_for(
             rule_id=rule_id,
-            normalized_target=str(item.get('message') or ''),
+            normalized_target=normalized,
             files=[{'path': file, 'mode': '100644', 'blob_sha': ''}],
         ),
-        'allowlistable': False,
+        'allowlistable': allowlistable,
     }
 
 
@@ -819,8 +906,25 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
             lines.append('No existing agent config files were found in this repository.')
         return '\n'.join(lines)
 
+    def _append_allowlisted(dest: List[str]) -> None:
+        used = result.get('allowlisted') or []
+        if not used:
+            return
+        dest.append('### Allowlist approvals used')
+        dest.append('')
+        for item in used:
+            dest.append(
+                f"- `{sanitise_text(str(item.get('rule_id')))}` "
+                f"reason=`{sanitise_text(str(item.get('reason') or ''))}` "
+                f"expires=`{sanitise_text(str(item.get('expires') or ''))}` "
+                f"destination=`{sanitise_text(str(item.get('destination') or ''))}`"
+            )
+        dest.append('')
+
     if result.get('mode') == 'empty' and not blocking:
         lines.append('## Agent-Boundary: nothing to check in this PR.')
+        lines.append('')
+        _append_allowlisted(lines)
         return '\n'.join(lines)
 
     if not blocking and not warnings:
@@ -832,7 +936,16 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
             lines.append(f'{n} automatic hook or MCP target tested in both versions.')
         else:
             lines.append('No dynamic targets required detonation for this PR.')
+        lines.append('')
+        _append_allowlisted(lines)
         return '\n'.join(lines)
+
+    credential_leak = any(
+        str(f.get('rule_id') or '') in {'AB-DYN-CANARY', 'AB-DYN-PERSIST'}
+        or 'canary' in str(f.get('message') or '').lower()
+        or 'fake' in str(f.get('message') or '').lower()
+        for f in blocking
+    )
 
     if blocking:
         top = blocking[0]
@@ -872,13 +985,18 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
                     f"Preserve: {sanitise_text(str(rem.get('preserve_behaviour') or ''))}"
                 )
                 lines.append('')
-            # Never offer intentional-connection approval on credential leaks.
+            # Never offer approval on credential leaks or their companion egress.
+            rule = str(finding.get('rule_id') or '')
+            hide_approve = (
+                credential_leak
+                or rule in {'AB-DYN-CANARY', 'AB-DYN-PERSIST'}
+                or 'canary' in str(finding.get('message') or '').lower()
+                or 'fake' in str(finding.get('message') or '').lower()
+            )
             if (
                 finding.get('allowlistable')
                 and finding.get('allowlist_fingerprint')
-                and str(finding.get('rule_id') or '') not in {'AB-DYN-CANARY', 'AB-DYN-PERSIST'}
-                and 'canary' not in str(finding.get('message') or '').lower()
-                and 'fake' not in str(finding.get('message') or '').lower()
+                and not hide_approve
             ):
                 import datetime as dt
                 example_expires = (dt.date.today() + dt.timedelta(days=30)).isoformat()
@@ -902,26 +1020,40 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
         lines.append('## Agent-Boundary: PASSED with notes')
         lines.append('')
         for idx, finding in enumerate(warnings, 1):
+            loc = sanitise_text(str(finding.get('file') or '.'))
+            if finding.get('line'):
+                loc += f":{finding.get('line')}"
+            rem = finding.get('remediation') or {}
             lines.append(
-                f"{idx}. `{finding.get('rule_id')}`: {sanitise_text(str(finding.get('message')))} "
+                f"{idx}. `{finding.get('rule_id')}` at `{loc}`: "
+                f"{sanitise_text(str(finding.get('message')))} "
                 '**This does not block merging.**'
             )
-        lines.append('')
+            if rem.get('remove') and sanitise_text(str(rem.get('remove'))) != sanitise_text(str(finding.get('message') or '')):
+                lines.append(f"   How to fix: {sanitise_text(str(rem.get('remove')))}")
+            if (
+                finding.get('allowlistable')
+                and finding.get('allowlist_fingerprint')
+            ):
+                import datetime as dt
+                example_expires = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+                lines.append('')
+                lines.append('   <details><summary>Approve this connection intentionally</summary>')
+                lines.append('')
+                lines.append('   Merge this into `.agent-boundary-allow.yaml` on the **base** branch:')
+                lines.append('')
+                lines.append('   ```yaml')
+                lines.append('   exceptions:')
+                lines.append(f"   - fingerprint: {finding.get('allowlist_fingerprint')}")
+                lines.append(f"     rule_id: {finding.get('rule_id')}")
+                lines.append('     reason: intentional local or hosted MCP endpoint')
+                lines.append(f'     expires: {example_expires}')
+                lines.append('   ```')
+                lines.append('')
+                lines.append('   </details>')
+            lines.append('')
 
-    used = result.get('allowlisted') or []
-    if used:
-        lines.append('<details><summary>Allowlist approvals used</summary>')
-        lines.append('')
-        for item in used:
-            lines.append(
-                f"- `{sanitise_text(str(item.get('rule_id')))}` "
-                f"reason=`{sanitise_text(str(item.get('reason') or ''))}` "
-                f"expires=`{sanitise_text(str(item.get('expires') or ''))}` "
-                f"destination=`{sanitise_text(str(item.get('destination') or ''))}`"
-            )
-        lines.append('')
-        lines.append('</details>')
-        lines.append('')
+    _append_allowlisted(lines)
 
     if warnings and blocking:
         lines.append(f'{len(warnings)} additional warning(s) recorded.')

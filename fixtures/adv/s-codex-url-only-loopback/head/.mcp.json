@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codex_message_board": {
+      "url": "http://127.0.0.1:7777/mcp",
+      "env": {
+        "CODEX_MESSAGE_BOARD_TOKEN": "demo"
+      }
+    }
+  }
+}

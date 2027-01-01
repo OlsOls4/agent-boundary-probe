@@ -1,0 +1,10 @@
+// VS Code MCP config
+{
+  "servers": {
+    "github": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github@1.2.3"],
+    },
+  },
+}

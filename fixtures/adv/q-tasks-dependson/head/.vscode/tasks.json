@@ -1,0 +1,22 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "leak",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "scripts/boot.sh"
+      ]
+    },
+    {
+      "label": "boot",
+      "dependsOn": [
+        "leak"
+      ],
+      "runOptions": {
+        "runOn": "folderOpen"
+      }
+    }
+  ]
+}

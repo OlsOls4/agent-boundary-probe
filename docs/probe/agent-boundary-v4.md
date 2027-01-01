@@ -206,7 +206,7 @@ On both Base and HEAD independently, build the reachable executable graph (depth
 
 ### 3.5 Special Modes
 
-- **Installation PR:** Detected when the PR newly adds Agent-Boundary in any of the three layouts (`.chainguard/ci.yaml`, `.chainguard/<name>.yaml`, `.chainguard/ci/<name>.yaml`, or matched by content signature), the check did not exist in Base, no other agent files changed, and no allowlist was added/changed. Passes quietly with a collapsed **Agent Surface Inventory** ("Existing settings did not fail this check.").
+- **Installation PR:** Detected when the PR newly adds Agent-Boundary in any of the three layouts (`.chainguard/ci.yaml`, `.chainguard/<name>.yaml`, `.chainguard/ci/<name>.yaml`, or matched by content signature), the check did not exist in Base, no other agent files changed, and no allowlist was added/changed. Passes quietly with a collapsed **Agent Surface Inventory** ("Existing agent settings were not tested.").
 - **No applicable files / empty repo:** Only when **both** Base and HEAD have zero relevant files. Prints `Agent-Boundary: nothing to check in this PR.`, exits 0.
 
 ### 3.6 Strict Fail-Closed State Table

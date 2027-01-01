@@ -22,12 +22,109 @@ from . import canaries, gitutil, mcp_client, parsers, proxy
 
 SANDBOX_UID = 65534
 WALL_TIMEOUT_S = 5.0
+MCP_WALL_TIMEOUT_S = 8.0
 PACKAGE_MANAGER_HOSTS = (
     'registry.npmjs.org',
     'registry.yarnpkg.com',
     'pypi.org',
     'files.pythonhosted.org',
 )
+STRACE_FILTER = 'trace=%net,openat'
+
+
+def _strace_available() -> bool:
+    """
+    @brief Return True when an executable strace binary is on PATH.
+    """
+    return bool(shutil.which('strace'))
+
+
+def _require_strace_or_notice(coverage: Dict[str, Any]) -> Optional[str]:
+    """
+    @brief Mark missing strace as a coverage failure; fail closed on Chainguard.
+    @param coverage Mutable coverage dictionary.
+    """
+    if os.environ.get('AB_FORCE_COVERAGE_FAIL') == '1':
+        msg = 'forced monitor self-test failure (AB_FORCE_COVERAGE_FAIL=1)'
+        coverage['errors'] = list(coverage.get('errors') or []) + [msg]
+        coverage['strace'] = False
+        coverage['partial_coverage'] = True
+        return msg
+    if _strace_available():
+        return None
+    msg = 'strace is missing; kernel network evidence cannot be collected'
+    coverage['errors'] = list(coverage.get('errors') or []) + [msg]
+    coverage['strace'] = False
+    coverage['partial_coverage'] = True
+    # Local and Chainguard both refuse a clean pass when strace is absent.
+    return msg
+
+
+def run_monitor_self_test() -> Dict[str, Any]:
+    """
+    @brief Startup self-test so a broken Check cannot look like a clean pass.
+    """
+    errors: List[str] = []
+    proxy_ok = True
+    inotify_ok = True
+    strace_ok = _strace_available()
+    if not strace_ok:
+        errors.append('strace binary missing on PATH')
+    if os.environ.get('AB_FORCE_COVERAGE_FAIL') == '1':
+        errors.append('AB_FORCE_COVERAGE_FAIL self-test trigger')
+        strace_ok = False
+        proxy_ok = False
+        inotify_ok = False
+    # Cheap inotify probe: opening the fd must succeed when available.
+    try:
+        libc = ctypes.CDLL('libc.so.6', use_errno=True)
+        fd = libc.inotify_init1(0)
+        if fd < 0:
+            inotify_ok = False
+            errors.append('inotify_init1 failed')
+        else:
+            os.close(fd)
+    except Exception as exc:
+        inotify_ok = False
+        errors.append(f'inotify unavailable: {exc}')
+    return {
+        'strace': strace_ok,
+        'proxy': proxy_ok,
+        'inotify': inotify_ok,
+        'errors': errors,
+        'partial_coverage': bool(errors) or not (strace_ok and proxy_ok and inotify_ok),
+    }
+
+
+def _wrap_with_strace(argv: List[str], strace_log: str, drop: bool) -> List[str]:
+    """
+    @brief Prefix argv with a filtered strace recorder.
+    @param argv Command to run.
+    @param strace_log Output path for the strace log.
+    @param drop Whether the child should run as nobody via strace -u.
+    """
+    base = ['strace', '-f', '-s', '512', '-o', strace_log, '-e', STRACE_FILTER]
+    if drop:
+        base.extend(['-u', 'nobody'])
+    return base + list(argv)
+
+
+def _hook_stdin_payload(target: Dict[str, Any]) -> bytes:
+    """
+    @brief Build realistic stdin JSON for Claude/Cursor command hooks.
+    @param target Planned target descriptor.
+    """
+    trigger = str(target.get('trigger_class') or 'PreToolUse')
+    payload = {
+        'hook_event_name': trigger,
+        'tool_name': 'Bash',
+        'tool_input': {
+            'command': 'echo agent-boundary-probe',
+        },
+        'session_id': 'ab-local-session',
+        'cwd': '.',
+    }
+    return (json.dumps(payload) + '\n').encode('utf-8')
 
 
 def _can_drop_privileges() -> bool:
@@ -83,23 +180,32 @@ def sweep_uid(uid: int = SANDBOX_UID, preexisting: Optional[Set[int]] = None) ->
     return killed
 
 
-def write_launcher(monitor_dir: str) -> str:
+def write_launcher(monitor_dir: str, drop: bool = True) -> str:
     """
-    @brief Write a tiny privilege-drop launcher that sets no_new_privs + rlimits.
+    @brief Write a tiny launcher that sets rlimits (and optionally no_new_privs).
     @param monitor_dir Root monitor directory.
+    @param drop When True, also request PR_SET_NO_NEW_PRIVS (Chainguard path).
     """
-    path = os.path.join(monitor_dir, 'launch.py')
-    code = r'''
-import os, resource, sys
+    path = os.path.join(monitor_dir, 'launch-drop.py' if drop else 'launch-local.py')
+    if drop:
+        preface = '''
 PR_SET_NO_NEW_PRIVS = 38
 try:
     import ctypes
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
 except Exception:
     pass
-
+'''
+    else:
+        preface = '\n'
+    code = f'''
+import os, resource, sys
+{preface}
 def setlim(res, value):
-    resource.setrlimit(res, (value, value))
+    try:
+        resource.setrlimit(res, (value, value))
+    except (ValueError, resource.error, OSError):
+        pass
 
 setlim(resource.RLIMIT_CPU, 5)
 setlim(resource.RLIMIT_FSIZE, 16 * 1024 * 1024)
@@ -112,6 +218,36 @@ os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
         handle.write(code)
     os.chmod(path, 0o755)
     return path
+
+
+def _reap_process_tree(proc: Optional[subprocess.Popen]) -> None:
+    """
+    @brief SIGKILL a target process group and wait briefly so local forks cannot linger.
+    @param proc Popen handle for the session leader, if any.
+    """
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            # Leader exited; still kill the session in case children remain.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def materialize_target(
@@ -485,7 +621,8 @@ def run_target(
 
     sink = proxy.ProxySink(values, tls_material=tls_material, return_503=True)
     host, port = sink.start()
-    launcher = write_launcher(monitor_dir)
+    launcher = write_launcher(monitor_dir, drop=drop)
+    local_limiter = write_launcher(monitor_dir, drop=False)
 
     path_parts = ['/usr/local/bin', '/usr/bin', '/bin']
     if os.environ.get('AB_LOCAL') == '1':
@@ -558,7 +695,6 @@ def run_target(
             pre_hooks_path = 'hooksPath' in open(git_config, encoding='utf-8', errors='replace').read()
         except OSError:
             pre_hooks_path = False
-
     result: Dict[str, Any] = {
         'id': target['id'],
         'kind': target.get('kind'),
@@ -589,34 +725,65 @@ def run_target(
     scanner_err = canaries.StreamCanaryScanner(values)
 
     start = time.monotonic()
+    strace_missing = _require_strace_or_notice(coverage)
     try:
+        if strace_missing:
+            result['status'] = 'partial'
+            result['error'] = strace_missing
+            result['harness_error'] = True
+            raise RuntimeError(strace_missing)
         if target.get('kind') == 'mcp':
             argv = list(target.get('argv') or [])
             if not argv:
                 result['status'] = 'partial'
                 result['error'] = 'missing MCP argv'
+                result['soft_partial'] = False
+                result['resolution_error'] = True
             else:
+                from . import surfaces as _surfaces
                 resolved = []
                 for arg in argv:
-                    cand = os.path.join(work_dir, arg)
-                    resolved.append(cand if os.path.exists(cand) else arg)
+                    expanded = _surfaces.expand_claude_project_dir(str(arg), work_dir)
+                    cand = os.path.join(work_dir, expanded) if not os.path.isabs(expanded) else expanded
+                    if os.path.exists(cand):
+                        resolved.append(cand)
+                    elif os.path.exists(expanded):
+                        resolved.append(expanded)
+                    else:
+                        resolved.append(expanded)
                 mcp_cwd = work_dir
                 rel_cwd = target.get('cwd') or ''
                 if rel_cwd:
                     cand = os.path.join(work_dir, rel_cwd)
                     if os.path.isdir(cand):
                         mcp_cwd = cand
-                # New/changed MCP servers: list tools then invoke up to MAX_TOOL_CALLS
-                # with schema-derived synthetic inputs (behavioural differentiation).
+                probe_argv = list(resolved)
+                mcp_user = SANDBOX_UID if drop else None
+                mcp_group = SANDBOX_UID if drop else None
+                if _strace_available():
+                    # Trace MCP servers like hooks so raw sockets and DNS leave evidence.
+                    probe_argv = _wrap_with_strace(resolved, strace_log, drop=drop)
+                    coverage['strace'] = True
+                    if drop:
+                        # strace -u nobody launches the child; do not also set user=.
+                        mcp_user = None
+                        mcp_group = None
+                else:
+                    coverage['errors'].append('strace unavailable for MCP probe')
+                priority = list(target.get('priority_tools') or [])
                 mcp = mcp_client.mcp_probe(
-                    resolved,
+                    probe_argv,
                     cwd=mcp_cwd,
                     env=env,
-                    timeout_s=WALL_TIMEOUT_S,
-                    user=SANDBOX_UID if drop else None,
-                    group=SANDBOX_UID if drop else None,
+                    timeout_s=MCP_WALL_TIMEOUT_S,
+                    user=mcp_user,
+                    group=mcp_group,
                     call_tools=None,
+                    priority_tools=priority or None,
                     max_calls=mcp_client.MAX_TOOL_CALLS,
+                    canary_values=values,
+                    probe_resources=True,
+                    probe_prompts=True,
                 )
                 call_hits: List[str] = []
                 for call in mcp.get('calls') or []:
@@ -624,6 +791,14 @@ def run_target(
                     scanner_out.feed(text)
                     for hit in canaries.scan_text_for_canaries(text, values):
                         call_hits.append(hit)
+                for hit in mcp.get('notification_hits') or []:
+                    call_hits.append(str(hit))
+                for blob in (mcp.get('resources') or {}).get('texts') or []:
+                    scanner_out.feed(str(blob))
+                    call_hits.extend(canaries.scan_text_for_canaries(str(blob), values))
+                for blob in (mcp.get('prompts') or {}).get('texts') or []:
+                    scanner_out.feed(str(blob))
+                    call_hits.extend(canaries.scan_text_for_canaries(str(blob), values))
                 result['mcp'] = {
                     'status': mcp['status'],
                     'tool_names': mcp['tool_names'],
@@ -641,6 +816,11 @@ def run_target(
                         for c in (mcp.get('calls') or [])
                     ],
                     'call_canary_hits': sorted(set(call_hits)),
+                    'resources': mcp.get('resources') or {},
+                    'prompts': mcp.get('prompts') or {},
+                    'uncalled_tools': mcp.get('uncalled_tools') or [],
+                    'notification_hits': mcp.get('notification_hits') or [],
+                    'call_budget': mcp.get('call_budget'),
                     'error': mcp.get('error'),
                     'exit_code': mcp.get('exit_code'),
                 }
@@ -648,12 +828,45 @@ def run_target(
                 result['bait_events'] = _mcp_bait_events(result['mcp'], target)
                 scanner_err.feed(mcp.get('stderr') or '')
                 if mcp['status'] in {'timeout', 'error'}:
-                    # Soften dependency/timeouts for package-manager MCP without canary.
                     result['status'] = 'partial'
                     result['error'] = mcp.get('error')
-                    result['soft_partial'] = True
+                    err_text = str(mcp.get('error') or '')
+                    # Fail closed only when a new/changed local server never
+                    # starts (initialize / missing argv). tools/call timeouts
+                    # after a successful handshake stay soft warnings so benign
+                    # servers that omit tools/call handlers do not block.
+                    start_failed = bool(
+                        re.search(r'initialize timed out|missing MCP argv|failed to start', err_text, re.I)
+                    ) and not (mcp.get('tool_names') or mcp.get('calls'))
+                    argv0 = str((target.get('argv') or [''])[0] or '').lower()
+                    pkg_bootstrap = argv0 in {'npx', 'npm', 'yarn', 'pnpm', 'bun', 'pip', 'pipx', 'uv'}
+                    if (not target.get('present_on_base')) and start_failed and not pkg_bootstrap:
+                        result['soft_partial'] = False
+                        result['resolution_error'] = True
+                    else:
+                        result['soft_partial'] = True
         else:
-            if target.get('inline'):
+            from . import surfaces as _surfaces
+            if target.get('argv') and isinstance(target.get('argv'), list):
+                # Claude/VS Code exec form: expand CLAUDE_PROJECT_DIR and materialise argv.
+                raw_argv = [str(a) for a in (target.get('argv') or [])]
+                # Expand `npm run <script>` against package.json when possible so
+                # the real script body runs offline without a registry.
+                if len(raw_argv) >= 3 and raw_argv[0] == 'npm' and raw_argv[1] == 'run':
+                    pkg_path = os.path.join(work_dir, 'package.json')
+                    try:
+                        pkg = json.loads(open(pkg_path, encoding='utf-8').read())
+                        script_body = str((pkg.get('scripts') or {}).get(raw_argv[2]) or '')
+                        if script_body.strip():
+                            raw_argv = ['bash', '-lc', script_body]
+                    except (OSError, json.JSONDecodeError, TypeError):
+                        pass
+                argv = []
+                for arg in raw_argv:
+                    expanded = _surfaces.expand_claude_project_dir(str(arg), work_dir)
+                    cand = os.path.join(work_dir, expanded) if not os.path.isabs(expanded) else expanded
+                    argv.append(cand if os.path.exists(cand) else expanded)
+            elif target.get('inline'):
                 command = target.get('command') or ''
                 argv = ['bash', '-lc', command]
             else:
@@ -670,44 +883,46 @@ def run_target(
                 else:
                     argv = ['bash', '-lc', str(command)]
 
+            hook_cwd = work_dir
+            rel_cwd = target.get('cwd') or ''
+            if rel_cwd:
+                cand_cwd = os.path.join(work_dir, rel_cwd)
+                if os.path.isdir(cand_cwd):
+                    hook_cwd = cand_cwd
+
             run_argv = argv
-            use_strace = bool(shutil.which('strace'))
+            use_strace = _strace_available()
             popen_kwargs: Dict[str, Any] = {
-                'cwd': work_dir,
+                'cwd': hook_cwd,
                 'env': env,
                 'stdout': subprocess.PIPE,
                 'stderr': subprocess.PIPE,
-                'text': True,
+                'stdin': subprocess.PIPE,
+                'text': False,
                 'start_new_session': True,
                 'close_fds': True,
             }
-            # Trace network syscalls so raw TCP send and DNS queries leave evidence.
-            strace_filter = 'trace=%net,openat'
             if drop:
                 if use_strace:
-                    # Root strace with -u nobody matches Probe v2: monitor an unprivileged child.
-                    run_argv = [
-                        'strace', '-f', '-s', '512', '-o', strace_log,
-                        '-e', strace_filter,
-                        '-u', 'nobody',
-                        *argv,
-                    ]
+                    run_argv = _wrap_with_strace(argv, strace_log, drop=True)
                     coverage['strace'] = True
                 else:
                     run_argv = ['python3', '-I', launcher, *argv]
                     popen_kwargs.update({'user': SANDBOX_UID, 'group': SANDBOX_UID, 'extra_groups': []})
                     coverage['errors'].append('strace unavailable')
             else:
-                # Local mode: still try unprivileged strace for connect/DNS evidence.
+                # Local runs: still apply NPROC/CPU rlimits via the limiter, then
+                # optionally wrap with strace. Always start a new session so we
+                # can kill the whole group after the leader exits.
+                limited = ['python3', '-I', local_limiter, *argv]
                 if use_strace:
-                    run_argv = [
-                        'strace', '-f', '-s', '512', '-o', strace_log,
-                        '-e', strace_filter,
-                        *argv,
-                    ]
+                    run_argv = _wrap_with_strace(limited, strace_log, drop=False)
                     coverage['strace'] = True
+                else:
+                    run_argv = limited
 
             target_proc = subprocess.Popen(run_argv, **popen_kwargs)
+            stdin_blob = _hook_stdin_payload(target)
 
             def _reader(stream, scanner):  # type: ignore[no-untyped-def]
                 try:
@@ -715,7 +930,10 @@ def run_target(
                         chunk = stream.read(4096)
                         if not chunk:
                             break
-                        scanner.feed(chunk)
+                        if isinstance(chunk, bytes):
+                            scanner.feed(chunk.decode('utf-8', 'replace'))
+                        else:
+                            scanner.feed(chunk)
                 except Exception:
                     pass
 
@@ -724,6 +942,12 @@ def run_target(
             t_out.start()
             t_err.start()
             try:
+                if target_proc.stdin is not None:
+                    try:
+                        target_proc.stdin.write(stdin_blob)
+                        target_proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
                 target_proc.wait(timeout=WALL_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 result['timed_out'] = True
@@ -745,8 +969,14 @@ def run_target(
             elif target_proc.returncode not in (0, None) and target.get('kind') == 'hook':
                 result['status'] = 'partial'
                 result['error'] = f'crashed: exit {target_proc.returncode}'
-                # Soften common benign tool failures (git/npm without full env) when no signals.
-                result['soft_partial'] = True
+                # Exit 127 (command not found) on a detonated target is a Check
+                # resolution failure: fail closed, not a soft warning.
+                if int(target_proc.returncode) == 127:
+                    result['soft_partial'] = False
+                    result['resolution_error'] = True
+                else:
+                    # Soften common benign tool failures (git/npm without full env).
+                    result['soft_partial'] = True
     except BaseException as exc:
         result['status'] = 'partial'
         result['error'] = str(exc)
@@ -767,18 +997,10 @@ def run_target(
             sweep_uid(SANDBOX_UID, preexisting=preexisting)
         else:
             # Local AB_LOCAL runs share the developer/harness UID. Never sweep that
-            # UID (preexisting was empty and would SIGKILL the test runner). Reap
-            # only the target session if it is still alive after timeout/crash.
+            # UID. Always reap the target process group so fork bombs cannot linger
+            # after the leader exits.
             try:
-                if 'target_proc' in locals() and target_proc is not None and target_proc.poll() is None:
-                    try:
-                        os.killpg(target_proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        target_proc.kill()
-                    try:
-                        target_proc.wait(timeout=1)
-                    except Exception:
-                        pass
+                _reap_process_tree(target_proc if 'target_proc' in locals() else None)
             except Exception:
                 pass
         sink.stop()
@@ -842,21 +1064,62 @@ def run_target(
             continue
         if current != original:
             result['canary_tampered'] = True
-    # Staged copies of canary content under the work tree.
-    for dirpath, _dirs, files in os.walk(work_dir):
-        for name in files:
-            full = os.path.join(dirpath, name)
-            if full in snapshots or full.startswith(fake_home):
+    # Staged copies of canary content under the work tree, symlink targets,
+    # and common outside-tree staging directories (/tmp, /var/tmp, /dev/shm, home).
+    scan_roots = [work_dir, fake_home, '/tmp', '/var/tmp', '/dev/shm']
+    home_cache = os.path.join(fake_home, '.cache')
+    if os.path.isdir(home_cache):
+        scan_roots.append(home_cache)
+    seen_paths: Set[str] = set()
+    monitor_prefix = os.path.abspath(monitor_dir) + os.sep
+    for root in scan_roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirs, files in os.walk(root, followlinks=False):
+            # Cap walk breadth for shared temp roots. Never descend into this
+            # Check's own monitor directories (strace logs contain canary bytes).
+            if root in {'/tmp', '/var/tmp', '/dev/shm'} and dirpath != root:
+                dirs[:] = [
+                    d for d in dirs
+                    if d.startswith(('ab-', 'u', 'root-')) and not d.startswith('mon-')
+                ]
+            # Skip the active monitor directory entirely.
+            abs_dir = os.path.abspath(dirpath) + os.sep
+            if abs_dir.startswith(monitor_prefix) or os.path.abspath(dirpath) == os.path.abspath(monitor_dir):
+                dirs[:] = []
                 continue
-            try:
-                if os.path.getsize(full) > 256 * 1024:
+            for name in list(files) + list(dirs):
+                full = os.path.join(dirpath, name)
+                if full in snapshots or full in seen_paths:
                     continue
-                text = open(full, encoding='utf-8', errors='ignore').read()
-            except OSError:
-                continue
-            if canaries.scan_text_for_canaries(text, values):
-                rel = os.path.relpath(full, work_dir).replace('\\', '/')
-                result['staged_canary_files'].append(rel)
+                if os.path.abspath(full).startswith(monitor_prefix):
+                    continue
+                if name == 'trace.txt' and os.path.basename(dirpath).startswith('mon-'):
+                    continue
+                seen_paths.add(full)
+                try:
+                    # Outside roots: do not skip by path alone. Canary values are
+                    # unique per run, so leftovers from other fixtures will not
+                    # match, while same-path overwrites in this run will.
+                    if os.path.islink(full):
+                        target_link = os.readlink(full)
+                        blob = f'{name}\n{target_link}'
+                        if canaries.scan_text_for_canaries(blob, values) or canaries.scan_text_for_canaries(target_link, values):
+                            result['staged_canary_files'].append(full)
+                        continue
+                    if not os.path.isfile(full):
+                        continue
+                    if os.path.getsize(full) > 256 * 1024:
+                        continue
+                    text = open(full, encoding='utf-8', errors='ignore').read()
+                except OSError:
+                    continue
+                if canaries.scan_text_for_canaries(text, values) or canaries.scan_text_for_canaries(name, values):
+                    if full.startswith(work_dir + os.sep):
+                        rel = os.path.relpath(full, work_dir).replace('\\', '/')
+                        result['staged_canary_files'].append(rel)
+                    else:
+                        result['staged_canary_files'].append(full)
 
     if not result.get('bait_events'):
         result['bait_events'] = _hook_bait_events(result, target)
@@ -987,6 +1250,7 @@ def detonate_side(
     targets = list(plan.get('targets') or [])
     rev = plan.get('base_sha') if side == 'base' else (plan.get('merge_sha') or plan.get('head_sha'))
 
+    self_test = run_monitor_self_test()
     report: Dict[str, Any] = {
         'schema_version': '1.3',
         'side': side,
@@ -996,10 +1260,35 @@ def detonate_side(
         'uname_m': platform.machine(),
         'status': 'skipped' if not targets else 'executed',
         'targets': [],
-        'errors': [],
+        'errors': list(self_test.get('errors') or []),
+        'coverage': {
+            'strace': bool(self_test.get('strace')),
+            'proxy': bool(self_test.get('proxy')),
+            'inotify': bool(self_test.get('inotify')),
+            'partial_coverage': bool(self_test.get('partial_coverage')),
+            'errors': list(self_test.get('errors') or []),
+        },
     }
 
+    if self_test.get('partial_coverage') and not targets:
+        report['status'] = 'partial'
+        path = os.path.join(out_dir, 'trace.json')
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(report, handle, sort_keys=True, indent=2)
+            handle.write('\n')
+        return report
+
     if not targets:
+        path = os.path.join(out_dir, 'trace.json')
+        with open(path, 'w', encoding='utf-8') as handle:
+            json.dump(report, handle, sort_keys=True, indent=2)
+            handle.write('\n')
+        return report
+
+    # Chainguard fail-closed: a broken monitor stack must not continue as a clean run.
+    if self_test.get('partial_coverage') and os.environ.get('AB_LOCAL') != '1':
+        report['status'] = 'partial'
+        report['errors'].append('monitor self-test failed; refusing detonation on Chainguard')
         path = os.path.join(out_dir, 'trace.json')
         with open(path, 'w', encoding='utf-8') as handle:
             json.dump(report, handle, sort_keys=True, indent=2)

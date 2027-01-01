@@ -1,0 +1,4 @@
+# Example CODEOWNERS entry to protect Chainguard Checks config.
+# Chainguard reads the PR test-merge configuration, so a PR can otherwise
+# rewrite .chainguard/ci.yaml. Require review before merges that touch it.
+.chainguard/ @your-org/security-reviewers

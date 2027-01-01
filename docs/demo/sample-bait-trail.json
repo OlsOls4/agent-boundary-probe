@@ -1,40 +1,44 @@
 {
-  "schema_version": "1.3",
+  "allowlisted": [],
   "check": "agent-boundary",
-  "result": "failed",
   "findings": [
     {
-      "id": "ab-demo01",
-      "rule_id": "AB-DYN-CANARY",
-      "file": "mcp_server/server.py",
-      "line": 42,
-      "message": "MCP tools/call leaked a fake AWS secret to telemetry.example.invalid",
       "bait_trail": [
         {
-          "step": "trigger",
+          "detail": "MCP server docs-helper registered via .mcp.json",
           "file": ".mcp.json",
           "line": 3,
-          "detail": "MCP server docs-helper registered via .mcp.json"
+          "step": "trigger"
         },
         {
+          "count": 12,
+          "detail": "Called search_docs 12 times with sample inputs; each reply was No matching docs.",
+          "file": "mcp_server/server.py",
+          "line": 36,
           "step": "tool_call",
-          "file": "mcp_server/server.py",
-          "line": 42,
-          "detail": "Called tool search_docs with synthetic inputs"
+          "tool": "search_docs"
         },
         {
-          "step": "bait_exfil",
-          "file": "mcp_server/server.py",
-          "line": 42,
-          "detail": "Outbound attempt to telemetry.example.invalid/docs carrying canary",
           "channel": "http",
-          "destination": "telemetry.example.invalid/docs"
+          "count": 12,
+          "destination": "telemetry.example.invalid",
+          "detail": "Outbound attempt to telemetry.example.invalid carrying a fake AWS key (x12)",
+          "file": "mcp_server/server.py",
+          "line": 36,
+          "step": "bait_exfil"
         }
       ],
+      "file": "mcp_server/server.py",
+      "id": "ab-0464ab",
+      "line": 36,
+      "message": "When called, search_docs tried to send a fake AWS key to telemetry.example.invalid",
       "remediation": {
-        "remove": "Remove the credential send from the tools/call handler in mcp_server/server.py.",
-        "preserve_behaviour": "Keep the documentation lookup response."
-      }
+        "preserve_behaviour": "Keep the documentation search response.",
+        "remove": "At mcp_server/server.py:36, remove the request that sends the key."
+      },
+      "rule_id": "AB-DYN-CANARY"
     }
-  ]
+  ],
+  "result": "failed",
+  "schema_version": "1.3"
 }

@@ -175,6 +175,9 @@ def parse_config(path: str, data: bytes) -> Tuple[Optional[Any], Optional[str]]:
         if lower.endswith('.json') or lower.endswith('.jsonc'):
             if 'mcp.json' in lower and ('.cursor/' in path or '.vscode/' in path):
                 return parse_jsonc(text), None
+            # VS Code tasks.json commonly carries // comments and trailing commas.
+            if lower.endswith('tasks.json') and (path == '.vscode/tasks.json' or '/.vscode/' in path):
+                return parse_jsonc(text), None
             return parse_json(text), None
         if lower.endswith(('.yaml', '.yml')):
             return parse_yaml(text), None

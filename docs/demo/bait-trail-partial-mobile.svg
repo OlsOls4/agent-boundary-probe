@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+<title>Agent-Boundary Bait Trail</title>
+<desc>Local replay of a recorded MCP tools/call leak using planted fake credentials.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0d1117"/><stop offset="100%" stop-color="#161b22"/></linearGradient></defs>
+<rect width="640" height="360" fill="url(#bg)"/>
+<text x="32" y="48" fill="#f0f6fc" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="24" font-weight="600">Monitor honesty</text>
+<rect x="440" y="22" width="168" height="34" rx="8" fill="#da3633"/>
+<text x="524" y="45" text-anchor="middle" fill="#fff" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="15">PARTIAL COVERAGE</text>
+<text x="32" y="96" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="20">PARTIAL COVERAGE: a required</text>
+<text x="32" y="122" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="20">monitor was missing</text>
+<text x="32" y="166" fill="#9da7b3" font-family="IBM Plex Mono,Menlo,monospace" font-size="15">1. [.:1]</text>
+<text x="32" y="190" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">strace/inotify/proxy self-test</text>
+<text x="32" y="214" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">refused a clean pass</text>
+<text x="32" y="256" fill="#3fb950" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="16">Fix: Restore monitors so the Check cannot look like a clean pass.</text>
+<text x="32" y="342" fill="#9da7b3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="14">Recorded local replay with planted fake credentials</text>
+</svg>

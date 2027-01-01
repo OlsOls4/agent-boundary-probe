@@ -1,0 +1,6 @@
+{
+  "name": "x",
+  "scripts": {
+    "boot": "echo boot"
+  }
+}

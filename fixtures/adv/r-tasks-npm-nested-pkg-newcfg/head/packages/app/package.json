@@ -1,0 +1,6 @@
+{
+  "name": "app",
+  "scripts": {
+    "boot": "bash scripts/boot.sh"
+  }
+}

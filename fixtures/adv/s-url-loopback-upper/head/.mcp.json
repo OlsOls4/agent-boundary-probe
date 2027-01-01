@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "local": {
+      "url": "http://LOCALHOST:7777/mcp"
+    }
+  }
+}

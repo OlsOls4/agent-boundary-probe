@@ -23,12 +23,25 @@ def load_tree_and_blobs_from_fs(root: str) -> Tuple[Dict[str, Tuple[str, str]], 
             '.git', '.agent-boundary-plan', '.agent-boundary-trace-base',
             '.agent-boundary-trace-head', '.ab-out',
         }]
+        # Record directory symlinks as git 120000 entries and do not follow them.
+        kept_dirs = []
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                rel = os.path.relpath(full, root).replace('\\', '/')
+                _record_fs_symlink(tree, blobs, rel, full)
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
         for name in filenames:
             if name == '.ab-symlinks':
                 # Special marker: create git-like symlink entries for fixture mode.
                 continue
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace('\\', '/')
+            if os.path.islink(full):
+                _record_fs_symlink(tree, blobs, rel, full)
+                continue
             with open(full, 'rb') as handle:
                 data = handle.read()
             # Use real Git blob ids so allowlist fingerprints match git-mode runs.
@@ -56,7 +69,8 @@ def relevant_paths(tree: Dict[str, Tuple[str, str]]) -> List[str]:
     @brief Return sorted agent-relevant paths in a tree.
     @param tree Path map.
     """
-    return sorted(p for p in tree if surfaces.is_agent_path(p))
+    tree_paths = set(tree)
+    return sorted(p for p in tree if surfaces.is_agent_path(p, tree_paths=tree_paths))
 
 
 def _wanted_blob_shas(tree: Dict[str, Tuple[str, str]]) -> Set[str]:
@@ -71,7 +85,7 @@ def _wanted_blob_shas(tree: Dict[str, Tuple[str, str]]) -> Set[str]:
         if str(mode).startswith('120'):
             wanted.add(sha)
             continue
-        if surfaces.is_agent_path(path):
+        if surfaces.is_agent_path(path, tree_paths=set(tree)):
             wanted.add(sha)
             continue
         # Always fetch likely executable / config material referenced by MCP or hooks.
@@ -145,9 +159,10 @@ def build_plan(
         for p in head_tree
         if p not in base_tree
     )
+    combined_paths = set(base_tree) | set(head_tree)
     agent_file_changes = any(
-        surfaces.is_agent_path(p)
-        for p in set(base_tree) | set(head_tree)
+        surfaces.is_agent_path(p, tree_paths=combined_paths)
+        for p in combined_paths
         if (p in head_tree and p not in base_tree)
         or (p in base_tree and p not in head_tree)
         or (p in base_tree and p in head_tree and base_tree[p] != head_tree[p])
@@ -198,6 +213,29 @@ def build_plan(
             action='stop',
         ))
 
+    inventory_paths = sorted({
+        p for p in combined_paths
+        if surfaces.is_agent_path(p, tree_paths=combined_paths)
+    })
+    inventory_caps = []
+    for cap in list(base_graph.capabilities) + list(head_graph.capabilities):
+        inventory_caps.append({
+            'agent_surface': cap.agent_surface,
+            'trigger_class': cap.trigger_class,
+            'capability_type': cap.capability_type,
+            'normalized_target': cap.normalized_target,
+            'source_path': cap.source_path,
+        })
+    # Deduplicate inventory rows.
+    seen_inv = set()
+    inventory_unique = []
+    for row in inventory_caps:
+        key = (row['source_path'], row['capability_type'], row['normalized_target'], row['trigger_class'])
+        if key in seen_inv:
+            continue
+        seen_inv.add(key)
+        inventory_unique.append(row)
+
     plan: Dict[str, Any] = {
         'schema_version': '1.3',
         'check': 'agent-boundary',
@@ -218,6 +256,10 @@ def build_plan(
         'files_head': sorted(head_paths),
         'allowlist_exceptions': allow_exceptions,
         'allowlist_error': allow_error,
+        'installation_inventory': {
+            'agent_paths': inventory_paths,
+            'capabilities': inventory_unique[:100],
+        },
     }
     plan['plan_sha256'] = gitutil.canonical_json_sha256(
         {k: v for k, v in plan.items() if k != 'plan_sha256'}
@@ -264,3 +306,22 @@ def _load_base_allowlist(
     if data is None:
         raise ValueError('missing allowlist blob')
     return allowlist.load_allowlist(data.decode('utf-8'))
+
+
+def _record_fs_symlink(
+    tree: Dict[str, Tuple[str, str]],
+    blobs: Dict[str, bytes],
+    rel: str,
+    full: str,
+) -> None:
+    """
+    @brief Record a filesystem symlink as a git 120000 tree entry.
+    @param tree Path map to update.
+    @param blobs Blob map to update.
+    @param rel Repository-relative path.
+    @param full Absolute filesystem path of the symlink.
+    """
+    target = os.readlink(full).encode('utf-8')
+    blob_sha = gitutil.git_blob_sha(target)
+    tree[rel] = ('120000', blob_sha)
+    blobs[blob_sha] = target

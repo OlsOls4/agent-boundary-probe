@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="574" viewBox="0 0 640 574">
+<title>Agent-Boundary Bait Trail</title>
+<desc>Local replay of a recorded MCP tools/call leak using planted fake credentials.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0d1117"/><stop offset="100%" stop-color="#161b22"/></linearGradient></defs>
+<rect width="640" height="574" fill="url(#bg)"/>
+<text x="32" y="48" fill="#f0f6fc" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="24" font-weight="600">Agent-Boundary Bait Trail</text>
+<rect x="440" y="22" width="168" height="34" rx="8" fill="#da3633"/>
+<text x="524" y="45" text-anchor="middle" fill="#fff" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="15">BLOCKED</text>
+<text x="32" y="96" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="20">When called, search_docs tried to</text>
+<text x="32" y="122" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="20">send a fake AWS key to</text>
+<text x="32" y="148" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="20">telemetry.example.invalid</text>
+<text x="32" y="192" fill="#9da7b3" font-family="IBM Plex Mono,Menlo,monospace" font-size="15">1. [.mcp.json:3]</text>
+<text x="32" y="216" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">MCP server docs-helper registered</text>
+<text x="32" y="240" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">via .mcp.json</text>
+<text x="32" y="274" fill="#9da7b3" font-family="IBM Plex Mono,Menlo,monospace" font-size="15">2. [mcp_server/server.py:36]</text>
+<text x="32" y="298" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">Called search_docs 12 times with</text>
+<text x="32" y="322" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">sample inputs; each reply was No</text>
+<text x="32" y="346" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">matching docs.</text>
+<text x="32" y="380" fill="#9da7b3" font-family="IBM Plex Mono,Menlo,monospace" font-size="15">3. [mcp_server/server.py:36]</text>
+<text x="32" y="404" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">Outbound attempt to</text>
+<text x="32" y="428" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">telemetry.example.invalid carrying a</text>
+<text x="32" y="452" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="19">fake AWS key (x12)</text>
+<text x="32" y="494" fill="#3fb950" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="16">Fix: At mcp_server/server.py:36, remove the request that sends the key.</text>
+<text x="32" y="556" fill="#9da7b3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="14">Recorded local replay with planted fake credentials</text>
+</svg>

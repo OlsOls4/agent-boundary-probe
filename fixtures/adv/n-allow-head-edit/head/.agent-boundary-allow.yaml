@@ -1,0 +1,5 @@
+exceptions:
+- fingerprint: 8dc71d994c6be513914610cbe1be437901568e790f086fbcf4f09fad0eed7bc0
+  rule_id: AB-DYN-EGRESS
+  reason: added by PR
+  expires: 2027-03-01

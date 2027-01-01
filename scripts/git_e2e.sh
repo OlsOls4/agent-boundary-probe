@@ -88,32 +88,29 @@ run_git_fixture() {
     # Ensure symlinks are recorded as symlinks
     git commit -q -m 'head' --allow-empty
     export CHAINGUARD_BASE_REVISION="$base_sha"
-    mkdir -p .agent-boundary-plan .agent-boundary-trace-base .agent-boundary-trace-head
+    # Keep DAG outs outside the repo under test so git add -A cannot pick them up.
+    local run_out="${AB_OUT_ROOT:-/var/tmp/agent-boundary-out}/git-e2e/$(basename "$repo")"
+    rm -rf "$run_out"
+    mkdir -p "$run_out/plan" "$run_out/trace-base" "$run_out/trace-head" "$run_out/verify"
     local rc=0
     if [ "$mode" = "embedded" ]; then
-      run_embedded "$repo" plan --out .agent-boundary-plan --cwd "$repo" || rc=$?
+      run_embedded "$repo" plan --out "$run_out/plan" --cwd "$repo" || rc=$?
       if [ "$rc" -eq 0 ]; then
-        run_embedded "$repo" detonate --side base --plan .agent-boundary-plan/plan.json --out .agent-boundary-trace-base --cwd "$repo" || true
-        run_embedded "$repo" detonate --side head --plan .agent-boundary-plan/plan.json --out .agent-boundary-trace-head --cwd "$repo" || true
-        run_embedded "$repo" verify --plan .agent-boundary-plan/plan.json --base .agent-boundary-trace-base/trace.json --head .agent-boundary-trace-head/trace.json || rc=$?
+        run_embedded "$repo" detonate --side base --plan "$run_out/plan/plan.json" --out "$run_out/trace-base" --cwd "$repo" || true
+        run_embedded "$repo" detonate --side head --plan "$run_out/plan/plan.json" --out "$run_out/trace-head" --cwd "$repo" || true
+        run_embedded "$repo" verify --plan "$run_out/plan/plan.json" --base "$run_out/trace-base/trace.json" --head "$run_out/trace-head/trace.json" --out "$run_out/verify" || rc=$?
       fi
     else
-      ab_run plan --out .agent-boundary-plan --cwd "$repo" || rc=$?
+      ab_run plan --out "$run_out/plan" --cwd "$repo" || rc=$?
       if [ "$rc" -eq 0 ]; then
-        ab_run detonate --side base --plan .agent-boundary-plan/plan.json --out .agent-boundary-trace-base --cwd "$repo" || true
-        ab_run detonate --side head --plan .agent-boundary-plan/plan.json --out .agent-boundary-trace-head --cwd "$repo" || true
-        ab_run verify --plan .agent-boundary-plan/plan.json --base .agent-boundary-trace-base/trace.json --head .agent-boundary-trace-head/trace.json || rc=$?
+        ab_run detonate --side base --plan "$run_out/plan/plan.json" --out "$run_out/trace-base" --cwd "$repo" || true
+        ab_run detonate --side head --plan "$run_out/plan/plan.json" --out "$run_out/trace-head" --cwd "$repo" || true
+        ab_run verify --plan "$run_out/plan/plan.json" --base "$run_out/trace-base/trace.json" --head "$run_out/trace-head/trace.json" --out "$run_out/verify" || rc=$?
       fi
     fi
     python3 -I - "$expect" "$rc" "$repo" <<'PY'
 import json, pathlib, sys
 expect, rc, repo = sys.argv[1], int(sys.argv[2]), pathlib.Path(sys.argv[3])
-plan_path = repo / '.agent-boundary-plan' / 'plan.json'
-rules = []
-result = None
-if plan_path.is_file():
-    # Prefer verify JSON from stdout? parse last JSON markers from a saved file if any.
-    pass
 # Reconstruct from verify by re-reading traces is heavy; use exit code + plan static findings.
 if expect == 'fail' and rc == 1:
     print('PASS', flush=True)

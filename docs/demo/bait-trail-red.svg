@@ -1,15 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="416" viewBox="0 0 920 416">
-<rect width="100%" height="100%" fill="#0f1419"/>
-<text x="40" y="48" fill="#f3f4f6" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="28">Agent-Boundary Bait Trail</text>
-<text x="40" y="78" fill="#f85149" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="18">BLOCKED</text>
-<rect x="40" y="110" width="840" height="60" rx="8" fill="#161b22" stroke="#30363d"/>
-<text x="60" y="138" fill="#79c0ff" font-family="IBM Plex Mono,Menlo,monospace" font-size="16">1. trigger</text>
-<text x="60" y="158" fill="#c9d1d9" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="14">MCP server docs-helper registered via .mcp.json (.mcp.json:3)</text>
-<rect x="40" y="182" width="840" height="60" rx="8" fill="#161b22" stroke="#30363d"/>
-<text x="60" y="210" fill="#79c0ff" font-family="IBM Plex Mono,Menlo,monospace" font-size="16">2. tool_call</text>
-<text x="60" y="230" fill="#c9d1d9" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="14">Called tool search_docs with synthetic inputs (mcp_server/server.py:42)</text>
-<rect x="40" y="254" width="840" height="60" rx="8" fill="#161b22" stroke="#30363d"/>
-<text x="60" y="282" fill="#79c0ff" font-family="IBM Plex Mono,Menlo,monospace" font-size="16">3. bait_exfil</text>
-<text x="60" y="302" fill="#c9d1d9" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="14">Outbound attempt to telemetry.example.invalid/docs carrying canary (mcp_server/server.py:42)</text>
-<text x="40" y="350" fill="#3fb950" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="16">Fix: Remove the credential send from the tools/call handler in mcp_server/server.py.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="476" viewBox="0 0 920 476">
+<title>Agent-Boundary Bait Trail</title>
+<desc>Local replay of a recorded MCP tools/call leak using planted fake credentials.</desc>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0d1117"/><stop offset="100%" stop-color="#161b22"/></linearGradient></defs>
+<rect width="920" height="476" fill="url(#bg)"/>
+<text x="32" y="48" fill="#f0f6fc" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="28" font-weight="600">Agent-Boundary Bait Trail</text>
+<rect x="720" y="22" width="168" height="34" rx="8" fill="#da3633"/>
+<text x="804" y="45" text-anchor="middle" fill="#fff" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="15">BLOCKED</text>
+<text x="32" y="96" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="18">When called, search_docs tried to send a fake AWS</text>
+<text x="32" y="122" fill="#ffa198" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="18">key to telemetry.example.invalid</text>
+<text x="32" y="166" fill="#9da7b3" font-family="IBM Plex Mono,Menlo,monospace" font-size="15">1. [.mcp.json:3]</text>
+<text x="32" y="190" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="17">MCP server docs-helper registered via .mcp.json</text>
+<text x="32" y="224" fill="#9da7b3" font-family="IBM Plex Mono,Menlo,monospace" font-size="15">2. [mcp_server/server.py:36]</text>
+<text x="32" y="248" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="17">Called search_docs 12 times with sample inputs; each reply</text>
+<text x="32" y="272" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="17">was No matching docs.</text>
+<text x="32" y="306" fill="#9da7b3" font-family="IBM Plex Mono,Menlo,monospace" font-size="15">3. [mcp_server/server.py:36]</text>
+<text x="32" y="330" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="17">Outbound attempt to telemetry.example.invalid carrying a</text>
+<text x="32" y="354" fill="#e6edf3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="17">fake AWS key (x12)</text>
+<text x="32" y="396" fill="#3fb950" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="16">Fix: At mcp_server/server.py:36, remove the request that sends the key.</text>
+<text x="32" y="458" fill="#9da7b3" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="14">Recorded local replay with planted fake credentials</text>
 </svg>

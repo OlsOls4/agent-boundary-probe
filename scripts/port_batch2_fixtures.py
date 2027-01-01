@@ -241,11 +241,18 @@ def main() -> None:
     write(ROOT / 'fp-allowlist-egress' / 'head' / '.claude' / 'settings.json', settings)
     write(ROOT / 'fp-allowlist-egress' / 'head' / 'scripts' / 'health.sh', hook, 0o755)
     write(ROOT / 'fp-allowlist-egress' / 'head' / 'README.md', 'docs\n')
-    # Drop any prior allowlist so fingerprint capture still sees AB-DYN-EGRESS.
+    # Capture the fingerprint without deleting the tracked allowlist file.
+    # Move it aside only under /var/tmp, then restore a fresh valid document.
     allow_path = ROOT / 'fp-allowlist-egress' / 'base' / '.agent-boundary-allow.yaml'
+    saved = None
     if allow_path.exists():
-        allow_path.unlink()
-    fp = _capture_egress_fingerprint(ROOT / 'fp-allowlist-egress')
+        saved = allow_path.read_text(encoding='utf-8')
+        allow_path.write_text('# temporarily empty during fingerprint capture\nexceptions: []\n', encoding='utf-8')
+    try:
+        fp = _capture_egress_fingerprint(ROOT / 'fp-allowlist-egress')
+    finally:
+        if saved is not None and not allow_path.exists():
+            allow_path.write_text(saved, encoding='utf-8')
     write(allow_path, (
         'exceptions:\n'
         f'- fingerprint: {fp}\n'
@@ -281,11 +288,15 @@ def _capture_egress_fingerprint(fixture: Path) -> str:
     import shutil
     os.environ['AB_LOCAL'] = '1'
     from agent_boundary.__main__ import main
-    out = fixture / '.ab-out-seed'
+    # Keep seed outs outside the fixture tree; in-repo --out paths are redirected.
+    out = Path('/var/tmp/agent-boundary-out') / 'fp-allowlist-seed'
     if out.exists():
         shutil.rmtree(out)
-    main(['fixture', str(fixture), '--out', str(out)])
-    verify = json.loads((out / 'verify' / 'verify.json').read_text(encoding='utf-8'))
+    code = main(['fixture', str(fixture), '--out', str(out)])
+    verify_path = out / 'verify' / 'verify.json'
+    if not verify_path.is_file():
+        raise RuntimeError(f'fingerprint capture missing verify.json (exit {code}) at {verify_path}')
+    verify = json.loads(verify_path.read_text(encoding='utf-8'))
     for finding in verify.get('findings') or []:
         if finding.get('rule_id') == 'AB-DYN-EGRESS' and finding.get('allowlist_fingerprint'):
             return str(finding['allowlist_fingerprint'])

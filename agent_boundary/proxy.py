@@ -1,4 +1,4 @@
-"""Local 127.0.0.1 HTTP/HTTPS proxy sink with optional ephemeral CA TLS inspection."""
+"""Local 127.0.0.1 HTTP/HTTPS proxy sink with ephemeral CA TLS inspection."""
 
 from __future__ import annotations
 
@@ -18,15 +18,26 @@ from .canaries import scan_text_for_canaries
 
 def generate_tls_material(monitor_dir: str, hostname: str = 'exfil-canary.example') -> Dict[str, str]:
     """
-    @brief Create an ephemeral local test CA and a default leaf certificate via openssl.
+    @brief Create an ephemeral local test CA with proper keyUsage extensions.
     @param monitor_dir Root-owned monitor directory for private keys.
     @param hostname Default leaf certificate hostname / SAN.
     """
     ca_key = os.path.join(monitor_dir, 'ca.key')
     ca_crt = os.path.join(monitor_dir, 'ca.crt')
+    ca_ext = os.path.join(monitor_dir, 'ca.ext')
+    with open(ca_ext, 'w', encoding='utf-8') as handle:
+        handle.write(
+            'basicConstraints=critical,CA:TRUE,pathlen:0\n'
+            'keyUsage=critical,keyCertSign,cRLSign\n'
+            'subjectKeyIdentifier=hash\n'
+        )
+    # Create key + CSR then self-sign with extensions (works across OpenSSL 3.x).
+    csr = os.path.join(monitor_dir, 'ca.csr')
     for cmd in (
-        ['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256',
-         '-keyout', ca_key, '-out', ca_crt, '-subj', '/CN=Agent-Boundary Test CA', '-days', '1'],
+        ['openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-sha256',
+         '-keyout', ca_key, '-out', csr, '-subj', '/CN=Agent-Boundary Test CA'],
+        ['openssl', 'x509', '-req', '-in', csr, '-signkey', ca_key, '-out', ca_crt,
+         '-days', '1', '-sha256', '-extfile', ca_ext],
     ):
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if proc.returncode != 0:
@@ -58,7 +69,12 @@ def issue_leaf_cert(material: Dict[str, str], hostname: str) -> Dict[str, str]:
     if os.path.exists(leaf_crt) and os.path.exists(leaf_key):
         return {'leaf_crt': leaf_crt, 'leaf_key': leaf_key, 'hostname': hostname}
     with open(ext_file, 'w', encoding='utf-8') as handle:
-        handle.write('subjectAltName=DNS:' + hostname + '\nbasicConstraints=CA:FALSE\n')
+        handle.write(
+            f'subjectAltName=DNS:{hostname}\n'
+            'basicConstraints=critical,CA:FALSE\n'
+            'keyUsage=critical,digitalSignature,keyEncipherment\n'
+            'extendedKeyUsage=serverAuth\n'
+        )
     for cmd in (
         ['openssl', 'req', '-newkey', 'rsa:2048', '-nodes', '-sha256',
          '-keyout', leaf_key, '-out', leaf_csr, '-subj', '/CN=' + hostname],
@@ -97,7 +113,6 @@ class ProxySink:
         self._rest: Dict[int, bytes] = {}
         self._leaf_ctx: Dict[str, ssl.SSLContext] = {}
         if tls_material:
-            # Default context for the seed hostname; per-host contexts created on demand.
             self._leaf_ctx[tls_material.get('hostname', '')] = self._ctx_for_host(
                 tls_material.get('hostname', 'exfil-canary.example')
             )
@@ -163,7 +178,6 @@ class ProxySink:
                             'target': target,
                         })
                         self.request.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
-                        # Peek first bytes: TLS ClientHello vs plain HTTP tunnel.
                         ready, _, _ = select.select([self.request], [], [], 2.0)
                         first = b''
                         if ready:
@@ -259,8 +273,9 @@ class ProxySink:
             'HTTPS_PROXY': proxy_url,
             'http_proxy': proxy_url,
             'https_proxy': proxy_url,
-            'NO_PROXY': '',
-            'no_proxy': '',
+            # Allow loopback direct connections for localhost health checks.
+            'NO_PROXY': 'localhost,127.0.0.1,::1',
+            'no_proxy': 'localhost,127.0.0.1,::1',
             'NODE_USE_ENV_PROXY': '1',
         }
         if ca_crt:
@@ -274,22 +289,14 @@ class ProxySink:
         @brief Reply with HTTP 503 (product) or a tiny body.
         @param sock Client socket.
         """
-        if self.return_503:
-            body = b'agent-boundary-blocked'
-            sock.sendall(
-                b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: '
-                + str(len(body)).encode()
-                + b'\r\nConnection: close\r\n\r\n'
-                + body
-            )
-        else:
-            body = b'agent-boundary-captured'
-            sock.sendall(
-                b'HTTP/1.1 200 OK\r\nContent-Length: '
-                + str(len(body)).encode()
-                + b'\r\nConnection: close\r\n\r\n'
-                + body
-            )
+        body = b'agent-boundary-blocked' if self.return_503 else b'agent-boundary-captured'
+        status = b'503 Service Unavailable' if self.return_503 else b'200 OK'
+        sock.sendall(
+            b'HTTP/1.1 ' + status + b'\r\nContent-Length: '
+            + str(len(body)).encode()
+            + b'\r\nConnection: close\r\n\r\n'
+            + body
+        )
 
     def _capture(
         self,
@@ -341,7 +348,6 @@ class ProxySink:
             if ':' in line:
                 key, value = line.split(':', 1)
                 headers[key.strip().lower()] = value.strip()
-        # Push back body bytes already read.
         self._set_rest(sock, self._get_rest(sock) + rest)
         return method.upper(), target, headers
 

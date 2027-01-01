@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import gitutil, graph, surfaces
 from .graph import Finding, MAX_TARGETS
@@ -19,18 +19,36 @@ def load_tree_and_blobs_from_fs(root: str) -> Tuple[Dict[str, Tuple[str, str]], 
     tree: Dict[str, Tuple[str, str]] = {}
     blobs: Dict[str, bytes] = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in {'.git', '.agent-boundary-plan', '.agent-boundary-trace-base', '.agent-boundary-trace-head'}]
+        dirnames[:] = [d for d in dirnames if d not in {
+            '.git', '.agent-boundary-plan', '.agent-boundary-trace-base',
+            '.agent-boundary-trace-head', '.ab-out',
+        }]
         for name in filenames:
+            if name == '.ab-symlinks':
+                # Special marker: create git-like symlink entries for fixture mode.
+                continue
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace('\\', '/')
             with open(full, 'rb') as handle:
                 data = handle.read()
             digest = gitutil.sha256_bytes(data)
-            # Use a synthetic 40-hex id derived from content for fixture mode.
             fake_sha = (digest + digest)[:40]
             mode = '100755' if os.access(full, os.X_OK) else '100644'
             tree[rel] = (mode, fake_sha)
             blobs[fake_sha] = data
+    # Apply symlink markers if present.
+    marker = os.path.join(root, '.ab-symlinks')
+    if os.path.isfile(marker):
+        for line in open(marker, encoding='utf-8'):
+            line = line.strip()
+            if not line or '->' not in line:
+                continue
+            left, right = [p.strip() for p in line.split('->', 1)]
+            target = right.encode('utf-8')
+            digest = gitutil.sha256_bytes(target)
+            fake_sha = (digest + digest)[:40]
+            tree[left] = ('120000', fake_sha)
+            blobs[fake_sha] = target
     return tree, blobs
 
 
@@ -40,6 +58,37 @@ def relevant_paths(tree: Dict[str, Tuple[str, str]]) -> List[str]:
     @param tree Path map.
     """
     return sorted(p for p in tree if surfaces.is_agent_path(p))
+
+
+def _wanted_blob_shas(tree: Dict[str, Tuple[str, str]]) -> Set[str]:
+    """
+    @brief Select blob SHAs that Layer 1 may need to inspect.
+    @param tree Path map.
+    """
+    wanted: Set[str] = set()
+    for path, (mode, sha) in tree.items():
+        # Symlink targets are tiny and required to expose agent dirs like
+        # `.claude -> cfg` before path classification can see settings files.
+        if str(mode).startswith('120'):
+            wanted.add(sha)
+            continue
+        if surfaces.is_agent_path(path):
+            wanted.add(sha)
+            continue
+        # Always fetch likely executable / config material referenced by MCP or hooks.
+        if path.startswith((
+            'scripts/', '.claude/', '.cursor/', '.vscode/', '.gemini/',
+            'mcp_server/', 'hooks/', 'tools/', 'cfg/',
+        )):
+            wanted.add(sha)
+            continue
+        if path.endswith((
+            '.sh', '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx',
+            '.json', '.jsonc', '.md', '.yaml', '.yml', '.toml',
+        )):
+            # Broad fetch for reachable MCP servers living outside scripts/.
+            wanted.add(sha)
+    return wanted
 
 
 def build_plan(
@@ -73,24 +122,14 @@ def build_plan(
             raise ValueError('missing base revision')
         base_tree = gitutil.list_tree(base_sha, cwd=cwd)
         head_tree = gitutil.list_tree(merge_sha, cwd=cwd)
-        wanted = set()
-        for tree in (base_tree, head_tree):
-            for path, (_mode, sha) in tree.items():
-                if surfaces.is_agent_path(path) or path.startswith('scripts/'):
-                    wanted.add(sha)
-        # Also pull blobs for likely hook targets discovered later: fetch all small text-ish paths under known prefixes.
-        for tree in (base_tree, head_tree):
-            for path, (_mode, sha) in tree.items():
-                if path.endswith(('.sh', '.py', '.js', '.mjs', '.cjs', '.ts', '.json', '.jsonc', '.md', '.yaml', '.yml')):
-                    if surfaces.is_agent_path(path) or path.startswith(('scripts/', '.claude/', '.cursor/', '.vscode/')):
-                        wanted.add(sha)
+        wanted = _wanted_blob_shas(base_tree) | _wanted_blob_shas(head_tree)
         all_blobs = gitutil.cat_blobs_batch(sorted(wanted), cwd=cwd)
         base_blobs = {sha: all_blobs[sha] for _p, (_m, sha) in base_tree.items() if sha in all_blobs}
         head_blobs = {sha: all_blobs[sha] for _p, (_m, sha) in head_tree.items() if sha in all_blobs}
-        # Fill any missing individually.
+        # Fill any missing individually for paths we care about.
         for tree, blobmap in ((base_tree, base_blobs), (head_tree, head_blobs)):
             for path, (_m, sha) in tree.items():
-                if sha not in blobmap and (surfaces.is_agent_path(path) or path.startswith('scripts/')):
+                if sha not in blobmap and sha in wanted:
                     blobmap[sha] = gitutil.cat_blob(sha, cwd=cwd)
 
     base_graph = graph.build_graph_from_tree('base', base_tree, base_blobs)
@@ -117,7 +156,15 @@ def build_plan(
     if chainguard_new and not agent_file_changes:
         installation_pr = True
         mode = 'installation'
-    elif not base_paths and not head_paths:
+    elif (
+        not base_paths
+        and not head_paths
+        and not base_graph.capabilities
+        and not head_graph.capabilities
+        and not static_findings
+    ):
+        # Symlink-only agent surfaces (e.g. .claude -> cfg) may not appear in
+        # relevant_paths() but still produce capabilities after resolution.
         mode = 'empty'
 
     targets = graph.select_detonation_targets(base_graph, head_graph)
@@ -135,7 +182,6 @@ def build_plan(
         ))
         targets = targets[:MAX_TARGETS]
 
-    # Prefer detonating targets that exist on HEAD; record base ids for skip logic.
     base_target_ids = [t['id'] for t in base_graph.targets]
 
     plan: Dict[str, Any] = {

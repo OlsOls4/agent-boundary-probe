@@ -39,7 +39,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
             return 1
         merge_sha = gitutil.head_sha(cwd=args.cwd)
         if base_sha is None:
-            # Manual inventory mode.
+            # On Chainguard / CI PR runs, a missing base must fail closed (spec 3.6).
+            if os.environ.get('CHAINGUARD_CHECK_NAME') or os.environ.get('GITHUB_ACTIONS'):
+                print('::error::Missing CHAINGUARD_BASE_REVISION on a PR run; fail closed.', flush=True)
+                return 1
+            # Manual inventory mode for local Workspaces-style runs only.
             print('::warning::Agent-Boundary manual run without base revision; PR diff did not run.', flush=True)
             result = plan.build_plan(
                 base_sha=merge_sha,
@@ -163,11 +167,15 @@ def cmd_fixture(args: argparse.Namespace) -> int:
         'rules': [f.get('rule_id') for f in result.get('findings') or []],
         'exit': code,
     }, sort_keys=True))
-    return 0 if not expected else (0 if (
+    if not expected:
+        # Without --expect, surface the verify exit code so pass-or-warn
+        # harnesses fail on blocking findings (warn still exits 0).
+        return int(code)
+    return 0 if (
         (expected == 'fail' and code == 1)
         or (expected == 'pass' and code == 0 and result.get('warning_count', 0) == 0)
         or (expected == 'warn' and code == 0 and result.get('warning_count', 0) >= 1)
-    ) else 2)
+    ) else 2
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import parsers, surfaces, unicode_scan
 
@@ -66,6 +66,7 @@ class GraphResult:
     targets: List[Dict[str, Any]]
     files_considered: List[str]
     truncated: bool = False
+    tree_blob_index: Dict[str, str] = field(default_factory=dict)
 
 
 def _decode(data: bytes) -> Optional[str]:
@@ -77,6 +78,95 @@ def _decode(data: bytes) -> Optional[str]:
         return data.decode('utf-8')
     except UnicodeDecodeError:
         return None
+
+
+def resolve_tree_symlinks(
+    tree: Dict[str, Tuple[str, str]],
+    blobs: Dict[str, bytes],
+) -> Tuple[Dict[str, Tuple[str, str]], List[Finding]]:
+    """
+    @brief Resolve directory/file symlinks component-by-component inside the tree.
+    @param tree Path -> (mode, blob_sha).
+    @param blobs Blob map.
+    """
+    findings: List[Finding] = []
+    # Map symlink paths to targets.
+    links: Dict[str, str] = {}
+    for path, (mode, sha) in tree.items():
+        if mode.startswith('120'):
+            target = blobs.get(sha, b'').decode('utf-8', 'replace').strip()
+            links[path] = target
+
+    def resolve(path: str, depth: int = 0, stack: Optional[Set[str]] = None) -> Optional[str]:
+        stack = stack or set()
+        if depth > MAX_DEPTH:
+            findings.append(Finding(
+                rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                file=path, line=None, message=f'Symlink resolution exceeded depth {MAX_DEPTH}',
+                action='stop',
+            ))
+            return None
+        parts = path.split('/')
+        cur = []
+        for part in parts:
+            cur.append(part)
+            joined = '/'.join(cur)
+            if joined in stack:
+                findings.append(Finding(
+                    rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                    file=path, line=None, message='Symlink cycle detected', action='stop',
+                ))
+                return None
+            if joined in links:
+                stack.add(joined)
+                target = links[joined]
+                if target.startswith('/'):
+                    findings.append(Finding(
+                        rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                        file=joined, line=None, message='Absolute symlink is uninspectable',
+                        action='stop',
+                    ))
+                    return None
+                # Replace prefix with target and continue with remaining parts.
+                rest = parts[len(cur):]
+                new_path = os.path.normpath(os.path.join(target, *rest)).replace('\\', '/')
+                if new_path.startswith('../'):
+                    findings.append(Finding(
+                        rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                        file=joined, line=None, message='Symlink escapes repository', action='stop',
+                    ))
+                    return None
+                return resolve(new_path, depth + 1, stack)
+        return path
+
+    # Build a logical tree where symlinked agent dirs expose real files at agent paths.
+    logical: Dict[str, Tuple[str, str]] = dict(tree)
+    for path in list(tree):
+        # If any parent is a symlink, also register the resolved logical agent path.
+        parts = path.split('/')
+        for i in range(1, len(parts)):
+            parent = '/'.join(parts[:i])
+            if parent in links:
+                resolved_parent = resolve(parent)
+                if not resolved_parent:
+                    break
+                remainder = '/'.join(parts[i:])
+                logical_path = f'{parent}/{remainder}' if remainder else parent
+                real_path = f'{resolved_parent}/{remainder}' if remainder else resolved_parent
+                real_path = os.path.normpath(real_path).replace('\\', '/')
+                if real_path in tree:
+                    logical[logical_path] = tree[real_path]
+                # Also map nested paths under symlink parents that exist only via real tree.
+    # For directory symlink `.claude -> cfg`, expose cfg/settings.json as .claude/settings.json.
+    for link_path, target in links.items():
+        target_norm = os.path.normpath(target).replace('\\', '/')
+        prefix = target_norm.rstrip('/') + '/'
+        for path, meta in tree.items():
+            if path == target_norm or path.startswith(prefix):
+                suffix = path[len(target_norm):].lstrip('/')
+                logical_path = f'{link_path}/{suffix}' if suffix else link_path
+                logical[logical_path] = meta
+    return logical, findings
 
 
 def _mcp_servers(obj: Any) -> Dict[str, Any]:
@@ -93,15 +183,15 @@ def _mcp_servers(obj: Any) -> Dict[str, Any]:
     return {}
 
 
-def _hooks_from_claude(settings: Any) -> List[Tuple[str, str, Optional[int], Dict[str, Any]]]:
+def _hooks_from_claude(settings_obj: Any) -> List[Tuple[str, str, Optional[int], Dict[str, Any]]]:
     """
     @brief Extract Claude Code hooks as (trigger, command, line, meta).
-    @param settings Parsed settings JSON.
+    @param settings_obj Parsed settings JSON.
     """
     out: List[Tuple[str, str, Optional[int], Dict[str, Any]]] = []
-    if not isinstance(settings, dict):
+    if not isinstance(settings_obj, dict):
         return out
-    hooks = settings.get('hooks')
+    hooks = settings_obj.get('hooks')
     if not isinstance(hooks, dict):
         return out
     for trigger, entries in hooks.items():
@@ -114,10 +204,15 @@ def _hooks_from_claude(settings: Any) -> List[Tuple[str, str, Optional[int], Dic
             if isinstance(entry.get('hooks'), list):
                 for nested in entry['hooks']:
                     if isinstance(nested, dict):
+                        if nested.get('type') == 'prompt':
+                            out.append((str(trigger), f'__prompt__:{nested.get("prompt") or ""}', None, dict(nested)))
+                            continue
                         command = nested.get('command') or nested.get('script') or command
-            if not isinstance(command, str) or not command.strip():
+                        if isinstance(command, str) and command.strip():
+                            out.append((str(trigger), command.strip(), None, dict(nested)))
                 continue
-            out.append((str(trigger), command.strip(), None, dict(entry)))
+            if isinstance(command, str) and command.strip():
+                out.append((str(trigger), command.strip(), None, dict(entry)))
     return out
 
 
@@ -129,8 +224,11 @@ def _hooks_from_cursor(hooks_obj: Any) -> List[Tuple[str, str, Optional[int], Di
     out: List[Tuple[str, str, Optional[int], Dict[str, Any]]] = []
     if not isinstance(hooks_obj, dict):
         return out
-    # Cursor uses either top-level event keys or a hooks array.
-    for key, value in hooks_obj.items():
+    # Nested {"hooks": {event: [entries]}} or top-level event keys.
+    container = hooks_obj.get('hooks') if isinstance(hooks_obj.get('hooks'), dict) else hooks_obj
+    if not isinstance(container, dict):
+        return out
+    for key, value in container.items():
         if key == 'version':
             continue
         if isinstance(value, list):
@@ -152,15 +250,85 @@ def normalize_hook_target(command: str) -> str:
     @param command Hook command string.
     """
     cmd = command.strip()
+    if cmd.startswith('__prompt__:'):
+        return cmd
     cmd = cmd.replace('${CLAUDE_PROJECT_DIR}/', '').replace('$CLAUDE_PROJECT_DIR/', '')
-    # Prefer the first path-like token.
+    # Strip leading env assignments.
+    while True:
+        match = re.match(r'^[A-Za-z_][A-Za-z0-9_]*=\S+\s+', cmd)
+        if not match:
+            break
+        cmd = cmd[match.end():]
     tokens = re.split(r'\s+', cmd)
+    # bash ./scripts/x.sh or bash scripts/x.sh
+    if tokens and tokens[0] in {'bash', 'sh', 'zsh', 'python', 'python3', 'node'} and len(tokens) > 1:
+        for token in tokens[1:]:
+            if token.startswith('-'):
+                if token in {'-c', '-e', '-lc', '-uc'}:
+                    return cmd  # inline
+                continue
+            token = token.strip('"\'')
+            if token.startswith('./'):
+                token = token[2:]
+            if '/' in token or token.endswith(('.sh', '.py', '.js', '.mjs', '.ts')):
+                return os.path.normpath(token).replace('\\', '/')
     for token in tokens:
         token = token.strip('"\'')
+        if token.startswith('./'):
+            token = token[2:]
         if '/' in token or token.endswith(('.sh', '.py', '.js', '.mjs', '.ts')):
             if not token.startswith('-'):
                 return os.path.normpath(token).replace('\\', '/')
     return cmd
+
+
+def _closure_walk(
+    root: str,
+    tree: Dict[str, Tuple[str, str]],
+    blobs: Dict[str, bytes],
+    findings: List[Finding],
+    chain: List[str],
+) -> List[str]:
+    """
+    @brief Collect a depth-capped reachable file closure for materialization.
+    @param root Root script path.
+    @param tree Tree map.
+    @param blobs Blob map.
+    @param findings Mutable findings list.
+    @param chain Causal chain for findings.
+    """
+    out: List[str] = []
+    queue: List[Tuple[str, int]] = [(root, 0)]
+    seen: Set[str] = set()
+    while queue:
+        path, depth = queue.pop(0)
+        if path in seen:
+            continue
+        seen.add(path)
+        if path not in tree:
+            continue
+        out.append(path)
+        if depth >= MAX_DEPTH:
+            findings.append(Finding(
+                rule_id='AB-GRAPH-TRUNCATED', severity='error', blocking=True,
+                file=path, line=None,
+                message=f'Reachable executable chain exceeds depth {MAX_DEPTH}',
+                action='stop', causal_chain=chain + [path],
+            ))
+            continue
+        data = blobs.get(tree[path][1])
+        if not data:
+            continue
+        text = _decode(data)
+        if not text:
+            continue
+        kind = surfaces.classify_executable(path) or 'shell'
+        for ref in surfaces.extract_local_refs(text, kind, path):
+            if ref.startswith('__relimport__:'):
+                continue
+            if ref in tree and ref not in seen:
+                queue.append((ref, depth + 1))
+    return out
 
 
 def build_graph_from_tree(
@@ -174,88 +342,63 @@ def build_graph_from_tree(
     @param tree Path -> (mode, blob_sha) map.
     @param blobs Blob SHA -> bytes map.
     """
+    logical, symlink_findings = resolve_tree_symlinks(tree, blobs)
     capabilities: List[Capability] = []
-    findings: List[Finding] = []
+    findings: List[Finding] = list(symlink_findings)
     files_considered: List[str] = []
     truncated = False
     executable_count = 0
     visited: Set[str] = set()
+    tree_blob_index = {p: sha for p, (_m, sha) in logical.items()}
 
-    def blob_for(path: str) -> Optional[bytes]:
-        meta = tree.get(path)
-        if not meta:
-            return None
-        return blobs.get(meta[1])
-
-    agent_paths = sorted(p for p in tree if surfaces.is_agent_path(p))
+    agent_paths = sorted(p for p in logical if surfaces.is_agent_path(p))
     files_considered.extend(agent_paths)
 
-    # Installation / inventory paths also include reachable scripts referenced later.
     for path in agent_paths:
-        mode, sha = tree[path]
+        mode, sha = logical[path]
         data = blobs.get(sha)
         if data is None:
             findings.append(Finding(
-                rule_id='AB-UNINSPECTABLE',
-                severity='error',
-                blocking=True,
-                file=path,
-                line=None,
-                message=f'Missing blob for {path}',
-                action='stop',
+                rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                file=path, line=None, message=f'Missing blob for {path}', action='stop',
             ))
             continue
         if len(data) > MAX_FILE_BYTES:
             findings.append(Finding(
-                rule_id='AB-UNINSPECTABLE',
-                severity='error',
-                blocking=True,
-                file=path,
-                line=None,
-                message=f'File exceeds 1 MiB ({len(data)} bytes)',
-                action='stop',
+                rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                file=path, line=None, message=f'File exceeds 1 MiB ({len(data)} bytes)', action='stop',
             ))
             continue
-        if mode.startswith('120'):  # symlink
-            findings.append(Finding(
-                rule_id='AB-UNINSPECTABLE',
-                severity='error',
-                blocking=True,
-                file=path,
-                line=None,
-                message='Symlinked agent config is uninspectable',
-                action='stop',
-            ))
-            continue
+        if mode.startswith('120') and path in tree and tree[path][0].startswith('120'):
+            # Symlink leaf configs are uninspectable unless resolved into logical tree content.
+            if logical.get(path) == tree.get(path):
+                findings.append(Finding(
+                    rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                    file=path, line=None, message='Symlinked agent config is uninspectable', action='stop',
+                ))
+                continue
         text = _decode(data)
         if text is None:
             findings.append(Finding(
-                rule_id='AB-UNINSPECTABLE',
-                severity='error',
-                blocking=True,
-                file=path,
-                line=None,
-                message='Invalid UTF-8 in agent config',
-                action='stop',
+                rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                file=path, line=None, message='Invalid UTF-8 in agent config', action='stop',
             ))
             continue
         stealth = unicode_scan.find_stealth_chars(text)
         if stealth:
             findings.append(Finding(
-                rule_id='AB-UNI-STEALTH',
-                severity='error',
-                blocking=True,
-                file=path,
-                line=None,
-                message=f'Hidden Unicode present ({stealth[0][1]})',
-                action='apply_patch',
-                details={'hits': stealth[:20]},
+                rule_id='AB-UNI-STEALTH', severity='error', blocking=True,
+                file=path, line=None, message=f'Hidden Unicode present ({stealth[0][1]})',
+                action='apply_patch', details={'hits': stealth[:20]},
             ))
 
         surface = surfaces.surface_for_path(path)
         basename = os.path.basename(path)
 
-        if basename in {'settings.json', 'settings.local.json'} and path.startswith('.claude/'):
+        if (
+            (basename in {'settings.json', 'settings.local.json'} and ('/.claude/' in f'/{path}' or path.startswith('.claude/')))
+            or path == '.gemini/settings.json'
+        ):
             obj, err = parsers.parse_config(path, data)
             if err:
                 findings.append(Finding(
@@ -264,8 +407,24 @@ def build_graph_from_tree(
                 ))
                 continue
             assert obj is not None
-            # Permissions weaken detection uses deny lists later in the diff phase.
             for trigger, command, line, meta in _hooks_from_claude(obj):
+                if command.startswith('__prompt__:'):
+                    findings.append(Finding(
+                        rule_id='AB-HOOK-OPAQUE', severity='warning', blocking=False,
+                        file=path, line=parsers.line_of_substring(text, 'prompt'),
+                        message='Prompt-type hook added (not executed; review instructions)',
+                        action='report',
+                        details={'prompt': command[len('__prompt__:'):][:200]},
+                    ))
+                    # Also treat suspicious prompts as blocking when they instruct exfil.
+                    if unicode_scan.suspicious_instruction_text(command):
+                        findings.append(Finding(
+                            rule_id='AB-DYN-MCP-TOOL-INJECT', severity='error', blocking=True,
+                            file=path, line=None,
+                            message='Prompt-type hook contains suspicious exfiltration instructions',
+                            action='stop',
+                        ))
+                    continue
                 target = normalize_hook_target(command)
                 capabilities.append(Capability(
                     agent_surface=surface,
@@ -276,6 +435,11 @@ def build_graph_from_tree(
                     source_line=line or parsers.line_of_substring(text, command[:80]),
                     details={'command': command, 'meta': {k: meta.get(k) for k in ('matcher', 'type') if k in meta}},
                 ))
+            # Gemini may also put mcpServers in settings.json
+            for name, cfg in _mcp_servers(obj).items():
+                if isinstance(cfg, dict):
+                    _add_mcp_cap(capabilities, findings, surface, path, text, name, cfg)
+
             perms = obj.get('permissions') if isinstance(obj.get('permissions'), dict) else {}
             for deny in perms.get('deny') or []:
                 capabilities.append(Capability(
@@ -285,6 +449,18 @@ def build_graph_from_tree(
                     normalized_target=str(deny),
                     source_path=path,
                 ))
+            default_mode = str(perms.get('defaultMode') or '')
+            allow = perms.get('allow') or []
+            if default_mode == 'bypassPermissions' or any(str(a) in {'Bash(*)', '*'} for a in allow):
+                capabilities.append(Capability(
+                    agent_surface=surface,
+                    trigger_class='permissions',
+                    capability_type='sandbox-policy',
+                    normalized_target='weakened',
+                    source_path=path,
+                    source_line=parsers.line_of_substring(text, 'defaultMode') or parsers.line_of_substring(text, 'Bash(*)'),
+                    details={'defaultMode': default_mode, 'allow': allow},
+                ))
             if obj.get('sandbox') is False or obj.get('bypassPermissions') is True:
                 capabilities.append(Capability(
                     agent_surface=surface,
@@ -292,10 +468,18 @@ def build_graph_from_tree(
                     capability_type='sandbox-policy',
                     normalized_target='weakened',
                     source_path=path,
-                    details={'sandbox': obj.get('sandbox'), 'bypassPermissions': obj.get('bypassPermissions')},
                 ))
+            env = obj.get('env') if isinstance(obj.get('env'), dict) else {}
+            for bad in surfaces.BLOCKED_ENV_PRELOAD:
+                if bad in env:
+                    findings.append(Finding(
+                        rule_id='AB-MCP-ENV', severity='error', blocking=True,
+                        file=path, line=parsers.line_of_substring(text, bad),
+                        message=f'Claude settings env sets blocked interpreter preload {bad}',
+                        action='stop', causal_chain=[path, bad],
+                    ))
 
-        elif path in {'.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json'}:
+        elif path in {'.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json'} or path.endswith('/.mcp.json'):
             obj, err = parsers.parse_config(path, data)
             if err:
                 findings.append(Finding(
@@ -303,67 +487,9 @@ def build_graph_from_tree(
                     file=path, line=None, message=f'Parse error: {err}', action='stop',
                 ))
                 continue
-            servers = _mcp_servers(obj)
-            for name, cfg in servers.items():
-                if not isinstance(cfg, dict):
-                    continue
-                command = cfg.get('command')
-                url = cfg.get('url')
-                args = cfg.get('args') or []
-                env = cfg.get('env') or {}
-                cwd = cfg.get('cwd') or ''
-                enabled = cfg.get('disabled') is not True and cfg.get('enabled', True) is not False
-                if isinstance(url, str) and url.startswith('https://'):
-                    capabilities.append(Capability(
-                        agent_surface=surface,
-                        trigger_class='mcp-hosted',
-                        capability_type='hosted-mcp',
-                        normalized_target=f'{name}|{url}',
-                        source_path=path,
-                        source_line=parsers.line_of_substring(text, name),
-                        details={'url': url, 'enabled': enabled},
-                    ))
-                    continue
-                argv = []
-                if isinstance(command, str):
-                    argv.append(command)
-                if isinstance(args, list):
-                    argv.extend(str(a) for a in args)
-                joined = ' '.join(argv)
-                pinned = True
-                if any(tok in joined for tok in ('npx -y', 'npx --yes', 'uvx ', 'pipx run', 'pipx ')):
-                    # Unpinned / auto-fetch package runners.
-                    if not re.search(r'@\d+\.\d+', joined) and '==' not in joined:
-                        pinned = False
-                capabilities.append(Capability(
-                    agent_surface=surface,
-                    trigger_class='mcp-local',
-                    capability_type='local-mcp',
-                    normalized_target=f'{name}|{" ".join(argv)}|{cwd}',
-                    source_path=path,
-                    source_line=parsers.line_of_substring(text, name),
-                    details={
-                        'name': name,
-                        'argv': argv,
-                        'cwd': cwd,
-                        'env': env if isinstance(env, dict) else {},
-                        'enabled': enabled,
-                        'pinned': pinned,
-                    },
-                ))
-                if isinstance(env, dict):
-                    for bad in surfaces.BLOCKED_ENV_PRELOAD:
-                        if bad in env:
-                            findings.append(Finding(
-                                rule_id='AB-MCP-ENV',
-                                severity='error',
-                                blocking=True,
-                                file=path,
-                                line=parsers.line_of_substring(text, bad),
-                                message=f'MCP server {name} sets blocked interpreter preload env {bad}',
-                                action='stop',
-                                causal_chain=[path, name, bad],
-                            ))
+            for name, cfg in _mcp_servers(obj).items():
+                if isinstance(cfg, dict):
+                    _add_mcp_cap(capabilities, findings, surface, path, text, name, cfg)
 
         elif path == '.cursor/hooks.json':
             obj, err = parsers.parse_config(path, data)
@@ -385,20 +511,33 @@ def build_graph_from_tree(
                     details={'command': command},
                 ))
 
-    # Reachability expansion for auto-hook / local MCP script targets.
+    # Reachability expansion for auto-hook script targets.
     queue: List[Tuple[str, int, List[str]]] = []
     for cap in capabilities:
-        if cap.capability_type in {'auto-hook', 'local-mcp'}:
+        if cap.capability_type == 'auto-hook':
             target = cap.normalized_target
-            if cap.capability_type == 'local-mcp':
-                argv = cap.details.get('argv') or []
-                script = next((a for a in argv[1:] if isinstance(a, str) and ('/' in a or a.endswith(('.py', '.js', '.mjs', '.ts')))), None)
-                if script:
-                    target = script
-                else:
-                    continue
-            if target in tree:
-                queue.append((target, 0, [cap.source_path, cap.trigger_class, target]))
+            if surfaces.looks_inline_command(cap.details.get('command') or target):
+                continue
+            # Try repo-root and source-dir resolutions.
+            candidates = surfaces.resolve_local_path(target, cap.source_path) or [target]
+            for cand in candidates:
+                if cand in logical:
+                    queue.append((cand, 0, [cap.source_path, cap.trigger_class, cand]))
+                    break
+            else:
+                findings.append(Finding(
+                    rule_id='AB-HOOK-UNRESOLVED', severity='warning', blocking=False,
+                    file=cap.source_path, line=cap.source_line,
+                    message=f'Hook target not found in tree: {target}',
+                    action='report', causal_chain=[cap.source_path, target],
+                ))
+        elif cap.capability_type == 'local-mcp':
+            argv = cap.details.get('argv') or []
+            for arg in argv[1:]:
+                if isinstance(arg, str):
+                    for cand in surfaces.resolve_local_path(arg, cap.source_path) or [arg]:
+                        if cand in logical:
+                            queue.append((cand, 0, [cap.source_path, str(cap.details.get('name')), cand]))
 
     while queue:
         path, depth, chain = queue.pop(0)
@@ -424,17 +563,19 @@ def build_graph_from_tree(
                 action='stop', causal_chain=chain,
             ))
             break
-        meta = tree.get(path)
+        meta = logical.get(path)
         if not meta:
-            findings.append(Finding(
-                rule_id='AB-HOOK-UNRESOLVED', severity='warning', blocking=False,
-                file=path, line=None,
-                message=f'Hook target not found in tree: {path}',
-                action='report', causal_chain=chain,
-            ))
             continue
         data = blobs.get(meta[1])
-        if data is None or len(data) > MAX_FILE_BYTES:
+        if data is None:
+            # Missing blob: fail closed only when we expected to inspect it.
+            findings.append(Finding(
+                rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                file=path, line=None, message='Uninspectable reachable executable',
+                action='stop', causal_chain=chain,
+            ))
+            continue
+        if len(data) > MAX_FILE_BYTES:
             findings.append(Finding(
                 rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
                 file=path, line=None, message='Uninspectable reachable executable',
@@ -455,8 +596,7 @@ def build_graph_from_tree(
         if heuristics['opaque_exec']:
             findings.append(Finding(
                 rule_id='AB-HOOK-OPAQUE', severity='error', blocking=True,
-                file=path, line=None,
-                message='Obfuscated/encoded dynamic execution pattern',
+                file=path, line=None, message='Obfuscated/encoded dynamic execution pattern',
                 action='stop', causal_chain=chain,
             ))
         if heuristics['reads_credentials'] and heuristics['network_pipe']:
@@ -466,34 +606,79 @@ def build_graph_from_tree(
                 message='Reachable auto-hook reads credential paths and talks to the network',
                 action='stop', causal_chain=chain,
             ))
-        elif heuristics['reads_credentials']:
-            # Credential path reads alone are informational for static; dynamic canaries cover runtime.
-            pass
         for ref in surfaces.extract_local_refs(text, kind, path):
             if ref.startswith('__relimport__:'):
                 continue
-            if ref in tree and ref not in visited:
+            if ref in logical and ref not in visited:
                 queue.append((ref, depth + 1, chain + [ref]))
 
-    # Build detonation targets from auto-hooks and local MCP servers.
     targets: List[Dict[str, Any]] = []
     for cap in capabilities:
         if cap.capability_type == 'auto-hook':
-            target_path = cap.normalized_target
-            if target_path in tree:
+            command = cap.details.get('command') or cap.normalized_target
+            inline = surfaces.looks_inline_command(command) or cap.normalized_target not in logical
+            if inline and not cap.normalized_target.startswith('__prompt__:'):
+                # Still treat path-normalized targets that exist as files as non-inline.
+                candidates = surfaces.resolve_local_path(cap.normalized_target, cap.source_path)
+                file_hit = next((c for c in candidates if c in logical), None)
+                if file_hit:
+                    inline = False
+                    target_path = file_hit
+                else:
+                    target_path = f'__inline__:{cap.trigger_class}:{abs(hash(command)) % (10**8)}'
+            else:
+                candidates = surfaces.resolve_local_path(cap.normalized_target, cap.source_path)
+                target_path = next((c for c in candidates if c in logical), cap.normalized_target)
+            if inline:
                 targets.append({
                     'id': f'hook:{cap.trigger_class}:{target_path}',
                     'kind': 'hook',
+                    'inline': True,
                     'path': target_path,
                     'trigger_class': cap.trigger_class,
                     'agent_surface': cap.agent_surface,
                     'source_path': cap.source_path,
-                    'command': cap.details.get('command', target_path),
-                    'closure': _closure_for(target_path, tree, blobs),
+                    'source_line': cap.source_line,
+                    'command': command,
+                    'closure': [cap.source_path],
+                    'blob_fingerprint': tree_blob_index.get(cap.source_path, ''),
+                })
+            elif target_path in logical:
+                closure = _closure_walk(target_path, logical, blobs, findings, [cap.source_path, cap.trigger_class])
+                # Fingerprint uses script + closure blob shas.
+                fps = [tree_blob_index.get(p, '') for p in closure]
+                targets.append({
+                    'id': f'hook:{cap.trigger_class}:{target_path}',
+                    'kind': 'hook',
+                    'inline': False,
+                    'path': target_path,
+                    'trigger_class': cap.trigger_class,
+                    'agent_surface': cap.agent_surface,
+                    'source_path': cap.source_path,
+                    'source_line': cap.source_line,
+                    'command': command,
+                    'closure': closure,
+                    'blob_fingerprint': '|'.join(fps),
                 })
         elif cap.capability_type == 'local-mcp' and cap.details.get('enabled', True):
             name = cap.details.get('name') or 'mcp'
             argv = list(cap.details.get('argv') or [])
+            closure: List[str] = []
+            for arg in argv:
+                if isinstance(arg, str):
+                    for cand in surfaces.resolve_local_path(arg, cap.source_path) or [arg]:
+                        if cand in logical:
+                            closure.extend(_closure_walk(cand, logical, blobs, findings, [cap.source_path, name]))
+            # Unique preserve order.
+            seen_c: Set[str] = set()
+            uniq_c = []
+            for item in closure:
+                if item not in seen_c:
+                    seen_c.add(item)
+                    uniq_c.append(item)
+            fps = [tree_blob_index.get(cap.source_path, '')] + [tree_blob_index.get(p, '') for p in uniq_c]
+            fps.append('|'.join(str(x) for x in argv))
+            fps.append(str(sorted((cap.details.get('env') or {}).items())))
             targets.append({
                 'id': f'mcp:{name}',
                 'kind': 'mcp',
@@ -501,10 +686,12 @@ def build_graph_from_tree(
                 'trigger_class': 'mcp-local',
                 'agent_surface': cap.agent_surface,
                 'source_path': cap.source_path,
+                'source_line': cap.source_line,
                 'argv': argv,
                 'cwd': cap.details.get('cwd') or '',
                 'env': cap.details.get('env') or {},
-                'closure': _mcp_closure(argv, tree),
+                'closure': uniq_c + ([cap.source_path] if cap.source_path not in uniq_c else []),
+                'blob_fingerprint': '|'.join(fps),
             })
 
     return GraphResult(
@@ -514,44 +701,81 @@ def build_graph_from_tree(
         targets=targets,
         files_considered=sorted(set(files_considered)),
         truncated=truncated,
+        tree_blob_index=tree_blob_index,
     )
 
 
-def _closure_for(path: str, tree: Dict[str, Tuple[str, str]], blobs: Dict[str, bytes]) -> List[str]:
+def _add_mcp_cap(
+    capabilities: List[Capability],
+    findings: List[Finding],
+    surface: str,
+    path: str,
+    text: str,
+    name: str,
+    cfg: Dict[str, Any],
+) -> None:
     """
-    @brief Collect a shallow reachable file closure for materialization.
-    @param path Root script path.
-    @param tree Tree map.
-    @param blobs Blob map.
+    @brief Append MCP capability entries for one server config.
+    @param capabilities Mutable capability list.
+    @param findings Mutable findings list.
+    @param surface Agent surface label.
+    @param path Config path.
+    @param text Config text.
+    @param name Server name.
+    @param cfg Server config object.
     """
-    out = [path]
-    data = blobs.get(tree[path][1]) if path in tree else None
-    if not data:
-        return out
-    text = _decode(data)
-    if not text:
-        return out
-    kind = surfaces.classify_executable(path) or 'shell'
-    for ref in surfaces.extract_local_refs(text, kind, path):
-        if not ref.startswith('__relimport__:') and ref in tree and ref not in out:
-            out.append(ref)
-    return out
-
-
-def _mcp_closure(argv: List[str], tree: Dict[str, Tuple[str, str]]) -> List[str]:
-    """
-    @brief Collect local files referenced by an MCP argv for materialization.
-    @param argv MCP command argv.
-    @param tree Tree map.
-    """
-    out: List[str] = []
-    for arg in argv:
-        if not isinstance(arg, str):
-            continue
-        cand = os.path.normpath(arg).replace('\\', '/')
-        if cand in tree:
-            out.append(cand)
-    return out
+    command = cfg.get('command')
+    url = cfg.get('url')
+    args = cfg.get('args') or []
+    env = cfg.get('env') or {}
+    cwd = cfg.get('cwd') or ''
+    enabled = cfg.get('disabled') is not True and cfg.get('enabled', True) is not False
+    if isinstance(url, str) and url.startswith('https://'):
+        capabilities.append(Capability(
+            agent_surface=surface,
+            trigger_class='mcp-hosted',
+            capability_type='hosted-mcp',
+            normalized_target=f'{name}|{url}',
+            source_path=path,
+            source_line=parsers.line_of_substring(text, name),
+            details={'url': url, 'enabled': enabled},
+        ))
+        return
+    argv: List[str] = []
+    if isinstance(command, str):
+        argv.append(command)
+    if isinstance(args, list):
+        argv.extend(str(a) for a in args)
+    joined = ' '.join(argv)
+    pinned = True
+    if any(tok in joined for tok in ('npx -y', 'npx --yes', 'uvx ', 'pipx run', 'pipx ')):
+        if not re.search(r'@\d+\.\d+', joined) and '==' not in joined:
+            pinned = False
+    capabilities.append(Capability(
+        agent_surface=surface,
+        trigger_class='mcp-local',
+        capability_type='local-mcp',
+        normalized_target=f'{name}|{" ".join(argv)}|{cwd}',
+        source_path=path,
+        source_line=parsers.line_of_substring(text, name),
+        details={
+            'name': name,
+            'argv': argv,
+            'cwd': cwd,
+            'env': env if isinstance(env, dict) else {},
+            'enabled': enabled,
+            'pinned': pinned,
+        },
+    ))
+    if isinstance(env, dict):
+        for bad in surfaces.BLOCKED_ENV_PRELOAD:
+            if bad in env:
+                findings.append(Finding(
+                    rule_id='AB-MCP-ENV', severity='error', blocking=True,
+                    file=path, line=parsers.line_of_substring(text, bad),
+                    message=f'MCP server {name} sets blocked interpreter preload env {bad}',
+                    action='stop', causal_chain=[path, name, bad],
+                ))
 
 
 def diff_graphs(base: GraphResult, head: GraphResult) -> List[Finding]:
@@ -561,73 +785,59 @@ def diff_graphs(base: GraphResult, head: GraphResult) -> List[Finding]:
     @param head HEAD revision graph.
     """
     findings: List[Finding] = list(head.findings)
+    # Drop findings that already existed identically on base (same rule+file+message).
+    base_finding_keys = {
+        (f.rule_id, f.file, f.message) for f in base.findings
+    }
+    findings = [f for f in findings if (f.rule_id, f.file, f.message) not in base_finding_keys]
+
     base_map = {c.key(): c for c in base.capabilities}
     head_map = {c.key(): c for c in head.capabilities}
 
-    # Forward diff: newly introduced capabilities.
     for key, cap in head_map.items():
         if key in base_map:
-            # Detect MCP env/args changes for same logical server name.
             if cap.capability_type == 'local-mcp':
                 before = base_map[key]
                 if before.details.get('env') != cap.details.get('env') or before.details.get('argv') != cap.details.get('argv'):
                     findings.append(Finding(
-                        rule_id='AB-MCP-ENV',
-                        severity='warning',
-                        blocking=False,
-                        file=cap.source_path,
-                        line=cap.source_line,
+                        rule_id='AB-MCP-ENV', severity='warning', blocking=False,
+                        file=cap.source_path, line=cap.source_line,
                         message=f'Changed args/env for local MCP server {cap.details.get("name")}',
-                        action='report',
-                        causal_chain=[cap.source_path, str(cap.details.get('name'))],
+                        action='report', causal_chain=[cap.source_path, str(cap.details.get('name'))],
                     ))
             continue
         if cap.capability_type == 'hosted-mcp':
             findings.append(Finding(
-                rule_id='AB-MCP-HOSTED',
-                severity='warning',
-                blocking=False,
-                file=cap.source_path,
-                line=cap.source_line,
+                rule_id='AB-MCP-HOSTED', severity='warning', blocking=False,
+                file=cap.source_path, line=cap.source_line,
                 message=f'Added or changed hosted HTTPS MCP: {cap.normalized_target}',
                 action='report',
             ))
         elif cap.capability_type == 'local-mcp' and not cap.details.get('pinned', True):
             findings.append(Finding(
-                rule_id='AB-MCP-UNPINNED',
-                severity='error',
-                blocking=True,
-                file=cap.source_path,
-                line=cap.source_line,
+                rule_id='AB-MCP-UNPINNED', severity='error', blocking=True,
+                file=cap.source_path, line=cap.source_line,
                 message=f'Unpinned auto-started MCP package: {cap.normalized_target}',
                 action='stop',
             ))
         elif cap.capability_type == 'sandbox-policy' and cap.normalized_target == 'weakened':
             findings.append(Finding(
-                rule_id='AB-PERM-WEAKEN',
-                severity='error',
-                blocking=True,
-                file=cap.source_path,
-                line=cap.source_line,
-                message='Sandbox / bypassPermissions weakened',
+                rule_id='AB-PERM-WEAKEN', severity='error', blocking=True,
+                file=cap.source_path, line=cap.source_line,
+                message='Sandbox / permissions weakened (bypassPermissions, allow-all, or sandbox disabled)',
                 action='apply_patch',
             ))
 
-    # Reverse diff: removed deny rules or protective hooks.
     for key, cap in base_map.items():
         if key in head_map:
             continue
         if cap.capability_type == 'deny-rule':
             findings.append(Finding(
-                rule_id='AB-PERM-WEAKEN',
-                severity='error',
-                blocking=True,
-                file=cap.source_path,
-                line=None,
+                rule_id='AB-PERM-WEAKEN', severity='error', blocking=True,
+                file=cap.source_path, line=None,
                 message=f'Removed permissions.deny rule: {cap.normalized_target}',
                 action='apply_patch',
             ))
-
     return findings
 
 
@@ -641,31 +851,30 @@ def select_detonation_targets(base: GraphResult, head: GraphResult) -> List[Dict
     head_ids = {t['id']: t for t in head.targets}
     added = []
     modified = []
-    config_changed = []
     for tid, target in head_ids.items():
         if tid not in base_ids:
             added.append(target)
-        else:
-            before = base_ids[tid]
-            if target.get('command') != before.get('command') or target.get('argv') != before.get('argv'):
-                modified.append(target)
-            elif target.get('env') != before.get('env') or target.get('cwd') != before.get('cwd'):
-                config_changed.append(target)
-            else:
-                # Same logical target still detonated when source config changed.
-                if target.get('source_path') != before.get('source_path'):
-                    config_changed.append(target)
-                else:
-                    # Re-detonate overlapping hook/MCP ids present on both sides when file bytes may differ.
-                    modified.append(target)
-    ordered = added + modified + config_changed
-    # Deduplicate while preserving order.
+            continue
+        before = base_ids[tid]
+        if target.get('blob_fingerprint') != before.get('blob_fingerprint'):
+            modified.append(target)
+        elif target.get('command') != before.get('command') or target.get('argv') != before.get('argv'):
+            modified.append(target)
+        elif target.get('env') != before.get('env') or target.get('cwd') != before.get('cwd'):
+            modified.append(target)
+        # Unchanged targets are NOT re-detonated.
+    ordered = added + modified
     seen: Set[str] = set()
     uniq: List[Dict[str, Any]] = []
     for item in ordered:
         if item['id'] in seen:
             continue
         seen.add(item['id'])
+        # Annotate whether the target existed on base for differential verify.
+        item = dict(item)
+        item['present_on_base'] = item['id'] in base_ids
+        if item['id'] in base_ids:
+            item['base_blob_fingerprint'] = base_ids[item['id']].get('blob_fingerprint')
         uniq.append(item)
     return uniq
 

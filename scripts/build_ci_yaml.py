@@ -11,14 +11,21 @@ import zipfile
 
 def package_zip(root: pathlib.Path) -> bytes:
     """
-    @brief Zip the agent_boundary package into memory.
+    @brief Zip the agent_boundary package with deterministic timestamps.
     @param root Repository root.
     """
     buf = io.BytesIO()
     pkg = root / 'agent_boundary'
+    # Fixed timestamp for reproducible embeds (2026-12-28 Probe v2 era).
+    fixed = (2026, 12, 28, 0, 0, 0)
     with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(pkg.rglob('*.py')):
-            zf.write(path, path.relative_to(root).as_posix())
+            data = path.read_bytes()
+            info = zipfile.ZipInfo(path.relative_to(root).as_posix())
+            info.date_time = fixed
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, data)
     return buf.getvalue()
 
 
@@ -34,18 +41,15 @@ def indent_block(text: str, spaces: int = 6) -> str:
 
 def main() -> None:
     """
-    @brief Write .chainguard/ci.yaml.
+    @brief Write .chainguard/ci.yaml that ALWAYS runs the embedded package.
     """
     root = pathlib.Path(__file__).resolve().parents[1]
     b64 = base64.b64encode(package_zip(root)).decode('ascii')
 
     bootstrap = f'''AB_EMBED_DIR="$(mktemp -d /var/tmp/ab-embed.XXXXXX)"
-# Prefer the checked-out package when present (dev loop); otherwise use the embedded zip.
-# python3 -I ignores PYTHONPATH, so callers pass AB_PY_ROOT into a tiny launcher.
-if [ -d agent_boundary ] && [ -f agent_boundary/__main__.py ]; then
-  AB_PY_ROOT="$PWD"
-else
-  python3 -I - "$AB_EMBED_DIR" <<'EMBED'
+# Always extract and run the embedded package. Never prefer a checked-out
+# agent_boundary/ tree from the PR under test (harness-tampering defence).
+python3 -I - "$AB_EMBED_DIR" <<'EMBED'
 import base64, io, pathlib, sys, zipfile
 dest = pathlib.Path(sys.argv[1])
 b64 = {b64!r}
@@ -53,8 +57,7 @@ raw = base64.b64decode(b64)
 with zipfile.ZipFile(io.BytesIO(raw)) as zf:
     zf.extractall(dest)
 EMBED
-  AB_PY_ROOT="$AB_EMBED_DIR"
-fi
+AB_PY_ROOT="$AB_EMBED_DIR"
 export AB_PY_ROOT
 ab_run() {{
   python3 -I - "$AB_PY_ROOT" "$@" <<'LAUNCH'
@@ -67,7 +70,6 @@ LAUNCH
     boot = indent_block(bootstrap, 6)
 
     def check_script(body: str) -> str:
-        # Replace direct module invocations with ab_run helper.
         body = body.replace('python3 -I -m agent_boundary ', 'ab_run ')
         return indent_block('set -euo pipefail\nexport TMPDIR=/var/tmp\n', 6) + '\n' + boot + '\n' + indent_block(body, 6)
 

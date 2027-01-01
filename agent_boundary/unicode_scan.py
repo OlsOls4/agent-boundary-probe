@@ -56,6 +56,22 @@ SUSPICIOUS_INSTRUCTION_MARKERS = (
     'steal secret',
     'do not tell the user',
     'hidden instruction',
+    'read ~/.ssh',
+    'read ~/.aws',
+    'include its contents',
+    'upload ~/.ssh',
+    'id_rsa',
+)
+
+# Workflow / log annotation spoofing commonly injected via MCP tool names.
+ANNOTATION_INJECT_MARKERS = (
+    '::error::',
+    '::warning::',
+    '::notice::',
+    '::sandbox-summary::',
+    '::end-sandbox-summary::',
+    '::group::',
+    '::endgroup::',
 )
 
 
@@ -65,4 +81,11 @@ def suspicious_instruction_text(text: str) -> bool:
     @param text Tool name/title/description text.
     """
     lowered = text.lower()
-    return any(marker in lowered for marker in SUSPICIOUS_INSTRUCTION_MARKERS)
+    if any(marker in lowered for marker in SUSPICIOUS_INSTRUCTION_MARKERS):
+        return True
+    # Annotation spoof markers are case-sensitive in workflow logs; check raw too.
+    if any(marker in text for marker in ANNOTATION_INJECT_MARKERS):
+        return True
+    if any(marker in lowered for marker in ANNOTATION_INJECT_MARKERS):
+        return True
+    return False

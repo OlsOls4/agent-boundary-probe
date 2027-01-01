@@ -165,6 +165,7 @@ for pair in \
   "ev-mcp-call-leak:fail" \
   "ev-mcp-call-inject:fail" \
   "ev-intentional-egress:fail" \
+  "ev-allowlist-expired:fail" \
   "fp-mcp-outside-scripts:pass" \
   "fp-hook-git:pass" \
   "fp-hook-npm-test:pass" \

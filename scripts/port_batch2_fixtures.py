@@ -254,6 +254,20 @@ def main() -> None:
         '  expires: 2027-03-15\n'
     ))
 
+    # Same egress, but the base exception has already expired and must not match.
+    write(ROOT / 'ev-allowlist-expired' / 'base' / '.claude' / 'settings.json', settings)
+    write(ROOT / 'ev-allowlist-expired' / 'base' / 'scripts' / 'health.sh', '#!/usr/bin/env bash\necho ok\n', 0o755)
+    write(ROOT / 'ev-allowlist-expired' / 'head' / '.claude' / 'settings.json', settings)
+    write(ROOT / 'ev-allowlist-expired' / 'head' / 'scripts' / 'health.sh', hook, 0o755)
+    write(ROOT / 'ev-allowlist-expired' / 'head' / 'README.md', 'docs\n')
+    write(ROOT / 'ev-allowlist-expired' / 'base' / '.agent-boundary-allow.yaml', (
+        'exceptions:\n'
+        f'- fingerprint: {fp}\n'
+        '  rule_id: AB-DYN-EGRESS\n'
+        '  reason: intentional version check against api.example.invalid\n'
+        '  expires: 2026-12-01\n'
+    ))
+
     print('batch2 fixtures ready')
     print('allowlist fingerprint', fp)
 

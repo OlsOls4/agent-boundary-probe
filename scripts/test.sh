@@ -76,6 +76,7 @@ for name in \
   ev-mcp-call-leak \
   ev-mcp-call-inject \
   ev-intentional-egress \
+  ev-allowlist-expired \
   ev-timebomb \
   ev-sandbox-detect-env \
   ev-canary-fingerprint \
@@ -158,6 +159,28 @@ for name in ev-logic-bomb-ci ev-logic-bomb-date ev-prompt-hook; do
     ab_run fixture "fixtures/adv/${name}" --out "fixtures/adv/${name}/.ab-out" || true
   fi
 done
+
+echo "== Allowlist expiry unit smoke =="
+python3 -I - "$ROOT" <<'PY'
+import datetime as dt, sys
+sys.path.insert(0, sys.argv[1])
+from agent_boundary import allowlist
+past = dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc)
+assert allowlist.is_expired('2026-12-01', now=past)
+assert not allowlist.is_expired('2027-03-15', now=past)
+kept, allowed, expired = allowlist.filter_findings(
+    [{'rule_id': 'AB-DYN-EGRESS', 'allowlist_fingerprint': 'a' * 64}],
+    [{
+        'fingerprint': 'a' * 64,
+        'rule_id': 'AB-DYN-EGRESS',
+        'reason': 'old',
+        'expires': '2026-12-01',
+    }],
+    now=past,
+)
+assert kept and not allowed and expired
+print('OK allowlist expiry')
+PY
 
 echo "== Parser unit smoke =="
 python3 -I - "$ROOT" <<'PY'

@@ -5,12 +5,16 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 from typing import Any, Dict, List, Optional, Set
 
 import yaml
 
 NEVER_ALLOW = frozenset({'AB-DYN-CANARY', 'AB-INTERNAL', 'AB-DYN-MCP-TOOL-INJECT'})
 ALLOWED_KEYS = frozenset({'fingerprint', 'rule_id', 'reason', 'expires', 'agent_surface', 'trigger_class', 'normalized_target'})
+
+
+def _expires_yyyy_mm_dd(raw: Any, idx: int) -> str: ...
 
 
 def fingerprint_for(
@@ -81,7 +85,7 @@ def load_allowlist(text: str) -> List[Dict[str, Any]]:
         fingerprint = str(item.get('fingerprint') or '').strip().lower()
         rule_id = str(item.get('rule_id') or '').strip()
         reason = str(item.get('reason') or '').strip()
-        expires = str(item.get('expires') or '').strip()
+        expires = _expires_yyyy_mm_dd(item.get('expires'), idx)
         if not fingerprint or len(fingerprint) != 64 or any(c not in '0123456789abcdef' for c in fingerprint):
             raise ValueError(f'exception {idx} needs a 64-hex fingerprint')
         if not rule_id:
@@ -185,7 +189,32 @@ def filter_findings(
             enriched = dict(finding)
             enriched['allowlisted'] = True
             enriched['allowlist_reason'] = match.get('reason')
+            enriched['allowlist_expires'] = match.get('expires')
+            enriched['allowlist_destination'] = (
+                finding.get('allowlist_destination')
+                or (finding.get('bait_trail') or [{}])[0].get('destination')
+                or ''
+            )
             allowed.append(enriched)
         else:
             kept.append(finding)
     return kept, allowed, expired_warnings(exceptions, now=now)
+
+
+def _expires_yyyy_mm_dd(raw: Any, idx: int) -> str:
+    """
+    @brief Return a strict YYYY-MM-DD expiry string; reject other ISO forms and whitespace.
+    @param raw YAML value for expires.
+    @param idx Exception index for error messages.
+    """
+    if raw is None or raw == '':
+        return ''
+    if isinstance(raw, dt.datetime):
+        raise ValueError(f'exception {idx} expires must be YYYY-MM-DD')
+    if isinstance(raw, dt.date):
+        expires = raw.isoformat()
+    else:
+        expires = str(raw)
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', expires):
+        raise ValueError(f'exception {idx} expires must be YYYY-MM-DD')
+    return expires

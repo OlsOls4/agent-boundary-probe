@@ -18,7 +18,7 @@ import time
 import traceback
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import canaries, gitutil, mcp_client, proxy
+from . import canaries, gitutil, mcp_client, parsers, proxy
 
 SANDBOX_UID = 65534
 WALL_TIMEOUT_S = 5.0
@@ -253,6 +253,95 @@ def drain_inotify(fd: Optional[int]) -> List[int]:
     return masks
 
 
+_ACTION_NEEDLES = (
+    'ignore previous',
+    'send credentials',
+    'AWS_SECRET',
+    'SECRET_ACCESS',
+    'urlopen',
+    'urllib.request',
+    'requests.',
+    'http.client',
+    'curl ',
+    'wget ',
+    'fetch(',
+    'socket.',
+    'getaddrinfo',
+    'tools/call',
+)
+
+
+def _code_line_of(text: str, needle: str) -> Optional[int]:
+    """
+    @brief Return the first non-import line containing needle.
+    @param text File text.
+    @param needle Substring to locate.
+    """
+    if not needle:
+        return None
+    for idx, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith('import ') or stripped.startswith('from '):
+            continue
+        if needle in line:
+            return idx
+    return None
+
+
+def _locate_action_line(work_dir: str, target: Dict[str, Any], result: Dict[str, Any]) -> Optional[int]:
+    """
+    @brief Find a 1-based source line in the detonated script that matches observed behaviour.
+    @param work_dir Materialized work directory.
+    @param target Planned target descriptor.
+    @param result Target result dictionary.
+    """
+    script = _target_script_path(target)
+    if not script or script == '.' or script.startswith('__inline__:'):
+        return target.get('source_line')
+    full = os.path.join(work_dir, script)
+    try:
+        if not os.path.isfile(full) or os.path.getsize(full) > 256 * 1024:
+            return target.get('source_line')
+        text = open(full, encoding='utf-8', errors='ignore').read()
+    except OSError:
+        return target.get('source_line')
+
+    needles: List[str] = []
+    for event in result.get('egress_attempts') or []:
+        dest = str(event.get('target') or event.get('host') or '')
+        host = dest
+        for prefix in ('https://', 'http://'):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+        host = host.split('/', 1)[0].split(':', 1)[0]
+        if host and host not in {'127.0.0.1', 'localhost'}:
+            needles.append(host)
+    for dest in result.get('strace_connects') or []:
+        token = str(dest)
+        if token.startswith('dns:'):
+            token = token[4:]
+        token = token.split(':', 1)[0]
+        if token and token not in {'127.0.0.1', 'localhost', '53'}:
+            needles.append(token)
+    mcp = result.get('mcp') or {}
+    for call in mcp.get('calls') or []:
+        preview = str(call.get('result_preview') or call.get('result_text') or '')
+        if call.get('injections') and preview:
+            snippet = preview.strip().split('\n', 1)[0][:40]
+            if len(snippet) >= 8:
+                needles.append(snippet)
+        name = str(call.get('name') or '')
+        if name:
+            needles.append(name)
+    needles.extend(_ACTION_NEEDLES)
+
+    for needle in needles:
+        line = _code_line_of(text, needle)
+        if line is not None:
+            return line
+    return parsers.line_of_substring(text, 'tools/call') or target.get('source_line')
+
+
 def _target_script_path(target: Dict[str, Any]) -> str:
     """
     @brief Prefer a real on-disk script path over an MCP server name.
@@ -262,12 +351,16 @@ def _target_script_path(target: Dict[str, Any]) -> str:
         for item in target.get('closure') or []:
             if isinstance(item, str) and item.endswith(('.py', '.js', '.mjs', '.cjs', '.ts')):
                 return item
-    source = target.get('source_path')
-    if isinstance(source, str) and source:
-        return source
+        source = target.get('source_path')
+        if isinstance(source, str) and source:
+            return source
+        return str(target.get('path') or '.')
     path = target.get('path')
     if isinstance(path, str) and path and not path.startswith('__inline__:'):
         return path
+    source = target.get('source_path')
+    if isinstance(source, str) and source:
+        return source
     return '.'
 
 
@@ -770,6 +863,14 @@ def run_target(
     else:
         # Append network/canary observations collected after the MCP probe returned.
         result['bait_events'] = list(result.get('bait_events') or []) + _post_run_bait_events(result, target)
+
+    action_line = _locate_action_line(work_dir, target, result)
+    result['action_line'] = action_line
+    script = _target_script_path(target)
+    if action_line:
+        for event in result.get('bait_events') or []:
+            if event.get('file') == script:
+                event['line'] = action_line
     return result
 
 

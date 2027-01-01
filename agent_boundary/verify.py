@@ -171,7 +171,7 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
             path = source
         if meta.get('kind') == 'mcp':
             path = _mcp_script_path(meta)
-        line = meta.get('source_line') or 1
+        line = head_t.get('action_line') or meta.get('source_line') or 1
         head_s = _signal_set(head_t)
         base_s = _signal_set(base_t)
         trail = list(head_s.get('bait_events') or [])

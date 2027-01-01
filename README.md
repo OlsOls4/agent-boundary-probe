@@ -74,16 +74,19 @@ Proven harness patterns from the live probe (63/63 on real Chainguard microVMs, 
 
 | Catches | Does not claim |
 |---|---|
-| New auto-hooks that leak fake canaries over HTTP/HTTPS | That a target is "proven safe" |
-| New outbound CONNECT/HTTP to non-loopback hosts | Visibility into clients that pin certs / bypass proxies (CONNECT host:port still recorded) |
+| New auto-hooks that leak fake canaries over HTTP/HTTPS (and encoded stdout) | That a target is "proven safe" |
+| New outbound CONNECT/HTTP/TCP and DNS attempts (proxy + root `strace`) | Visibility into clients that pin certs / bypass proxies (CONNECT host:port still recorded) |
 | MCP `tools/list` hidden Unicode / suspicious instructions | Coverage of MCP `tools/call` |
-| Unpinned `npx -y` / `uvx` MCP packages, stealth Unicode, weakened deny rules | Detection of delayed time bombs beyond the 5s wall clock |
-| Persistence into `.git/hooks` or shell profiles during detonation | Host-side egress emptiness as proof of no network attempt |
+| Unpinned `npx -y` / `uvx` MCP packages, stealth Unicode, weakened deny rules | Detection of calendar/CI logic bombs that stay dormant inside the 5s wall clock |
+| Persistence into `.git/hooks`, profiles, autostart, or canary tamper/staging | Host-side egress emptiness as proof of no network attempt |
 
 ## Honest limitations
 
 - Default guest has **no seccomp filter**; containment relies on the offline microVM, network policy, and the unprivileged user.
-- Direct raw sockets that ignore proxy vars are contained by the offline VM; root `strace` / `inotify` observe them without always naming the process.
+- Direct raw sockets and DNS lookups that ignore proxy vars are contained by the offline VM; root `strace` records `connect`/`send`/`sendto` (and canary bytes in those traces), and `inotify` records canary file access.
+- Logic bombs keyed on future dates or CI-only env vars can stay dormant in the 5-second detonation window; that limit is intentional and documented.
+- The detonation environment still exposes ordinary proxy variables (`HTTP_PROXY` / `HTTPS_PROXY`) for TLS inspection. Obvious harness markers such as `AB_GATE_FD` and `ab-home-*` HOME paths are not used.
+- Canaries use documented fake prefixes (`ghp_00abndry`, `sk-abndry`, `AKIAABNDRY`, `abndry/aws/`, and related) rather than live cloud credentials.
 - Codex / Skills / Copilot instruction surfaces are post-core (parsers are ready; rules expand after core stays green live).
 - Chainguard reads `.chainguard/` from the PR test-merge; protect it with CODEOWNERS + required review when you can.
 
@@ -93,17 +96,19 @@ Proven harness patterns from the live probe (63/63 on real Chainguard microVMs, 
 |---|---|
 | `.chainguard/ci.yaml` | **Copy-pasteable Check** (embedded package; regenerate with `make ci-yaml`) |
 | `agent_boundary/` | Source of truth for Layer 1 + Layer 2 + verify |
-| `fixtures/` | clean, malicious-hook, mcp-tool-inject, transitive-include, benign-additive |
+| `fixtures/` | Shipped fixtures plus `fixtures/adv/` adversarial / false-positive cases |
 | `examples/demo-fail/`, `examples/demo-fix/` | Judge demo snippets |
 | `docs/probe/` | Live probe workflow + results (reference only; not the product Check) |
-| `scripts/test.sh` | Local fixture runner |
+| `scripts/test.sh` | Local fixture-mode runner |
+| `scripts/git_e2e.sh` | Git-mode end-to-end runner (fresh repos + real plan/detonate/verify) |
 
 ## Development
 
 ```bash
-make test       # local fixtures + AST parse
+make test       # local fixtures + AST parse (+ adversarial set)
 make ci-yaml    # rebuild single-file Check from agent_boundary/
 make validate   # YAML + embedded Python AST (+ chainctl if installed)
+make git-e2e    # git-backed DAG simulation on shipped + adversarial fixtures
 ```
 
 Install `chainctl` (no auth needed for validate):

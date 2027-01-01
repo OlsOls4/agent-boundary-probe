@@ -84,7 +84,8 @@ Additional honest limits:
 - Proxy variables (`HTTP_PROXY` / `HTTPS_PROXY`) remain visible for TLS inspection. Harness markers such as `AB_GATE_FD` and `ab-home-*` HOME paths are not used.
 - Canaries use documented fake prefixes (`ghp_00abndry`, `sk-abndry`, `AKIAABNDRY`, `abndry/aws/`, and related).
 - Intentional egress can be approved via base-branch `.agent-boundary-allow.yaml` (fingerprint + reason + YYYY-MM-DD expiry). Credential leaks are never allowlistable.
-- Runtime outputs stay under `/var/tmp` or Checks `outputs` dirs so `git add -A` cannot pick them up.
+- Runtime outputs stay under `/var/tmp` or Checks `outputs` dirs so `git add -A` cannot pick them up. Documented ignore list: `.ab-out/`, `.agent-boundary-plan/`, `.agent-boundary-trace-*/`, `.agent-boundary-pkg/`, `.agent-boundary-verify/`, `/var/tmp/agent-boundary-out/`.
+- `fixtures/` and `examples/` hold inert test and demo copies. They are not treated as live agent surfaces. Do not put real hooks or MCP config in those directories. Nested `.mcp.json`, `.claude/settings.json`, and `.vscode/tasks.json` elsewhere in the tree are scanned.
 
 ## Exceptions (allowlist)
 

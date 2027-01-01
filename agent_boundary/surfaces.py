@@ -74,6 +74,29 @@ PACKAGE_MANAGER_HOSTS = (
     'sum.golang.org',
 )
 
+# Inert copies used by local tests. Coding agents do not load these when the
+# repository root is opened. Do not place live agent configuration here.
+TEST_CORPUS_PREFIXES = (
+    'fixtures/',
+    'examples/',
+)
+
+AGENT_DIR_MARKERS = (
+    '.claude/',
+    '.cursor/',
+    '.vscode/',
+    '.gemini/',
+)
+
+
+def is_test_corpus_path(path: str) -> bool:
+    """
+    @brief Return True when path is a shipped fixture or demo copy.
+    @param path Repository-relative path.
+    """
+    norm = path.replace('\\', '/')
+    return any(norm.startswith(prefix) for prefix in TEST_CORPUS_PREFIXES)
+
 
 def is_agent_path(path: str) -> bool:
     """
@@ -81,16 +104,16 @@ def is_agent_path(path: str) -> bool:
     @param path Repository-relative path.
     """
     norm = path.replace('\\', '/')
+    if is_test_corpus_path(norm):
+        return False
     for exact, _surface in AGENT_ENTRY_GLOBS:
-        if norm == exact:
+        if _matches_entry(norm, exact):
             return True
-    if any(norm.startswith(prefix) for prefix in HOOK_DIR_PREFIXES):
+    if _under_hook_dir(norm):
         return True
     if norm.endswith(DOC_MARKERS) or os.path.basename(norm) in DOC_MARKERS:
         return True
-    if norm.endswith('/.mcp.json') or norm == '.mcp.json':
-        return True
-    if norm.startswith('.claude/') or norm.startswith('.cursor/') or norm.startswith('.vscode/') or norm.startswith('.gemini/'):
+    if _under_agent_dir(norm):
         if norm.endswith(('.json', '.jsonc', '.md', '.sh', '.py', '.js', '.mjs', '.cjs', '.ts')):
             return True
     return False
@@ -103,17 +126,17 @@ def surface_for_path(path: str) -> str:
     """
     norm = path.replace('\\', '/')
     for exact, surface in AGENT_ENTRY_GLOBS:
-        if norm == exact:
+        if _matches_entry(norm, exact):
+            if exact == '.mcp.json' and norm != '.mcp.json':
+                return 'mcp-nested'
             return surface
-    if norm.endswith('/.mcp.json'):
-        return 'mcp-nested'
-    if norm.startswith('.claude/'):
+    if _has_dir_marker(norm, '.claude/'):
         return 'claude-code'
-    if norm.startswith('.cursor/'):
+    if _has_dir_marker(norm, '.cursor/'):
         return 'cursor'
-    if norm.startswith('.vscode/'):
+    if _has_dir_marker(norm, '.vscode/'):
         return 'vscode'
-    if norm.startswith('.gemini/'):
+    if _has_dir_marker(norm, '.gemini/'):
         return 'gemini-cli'
     if os.path.basename(norm) == 'CLAUDE.md':
         return 'claude-code'
@@ -286,3 +309,37 @@ def looks_inline_command(command: str) -> bool:
     if any(ch in cmd for ch in ('|', ';', '&&', '||', '`', '$(')):
         return True
     return True
+
+
+def _matches_entry(norm: str, exact: str) -> bool:
+    """
+    @brief Return True when norm is the entry file at the root or nested.
+    @param norm Normalised repository-relative path.
+    @param exact Root-relative agent entry path.
+    """
+    return norm == exact or norm.endswith('/' + exact)
+
+
+def _has_dir_marker(norm: str, marker: str) -> bool:
+    """
+    @brief Return True when marker appears as a directory segment.
+    @param norm Normalised repository-relative path.
+    @param marker Directory marker such as `.claude/`.
+    """
+    return norm.startswith(marker) or ('/' + marker) in ('/' + norm)
+
+
+def _under_agent_dir(norm: str) -> bool:
+    """
+    @brief Return True when path sits under a tracked agent directory.
+    @param norm Normalised repository-relative path.
+    """
+    return any(_has_dir_marker(norm, marker) for marker in AGENT_DIR_MARKERS)
+
+
+def _under_hook_dir(norm: str) -> bool:
+    """
+    @brief Return True when path sits under a tracked hook directory.
+    @param norm Normalised repository-relative path.
+    """
+    return any(_has_dir_marker(norm, prefix) for prefix in HOOK_DIR_PREFIXES)

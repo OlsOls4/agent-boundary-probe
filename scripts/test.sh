@@ -218,6 +218,20 @@ assert kept and not allowed and expired
 print('OK allowlist expiry')
 PY
 
+echo "== Agent path discovery smoke =="
+python3 -I - "$ROOT" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from agent_boundary import surfaces
+assert not surfaces.is_agent_path('fixtures/adv/n-mcp-second-call/head/.mcp.json')
+assert not surfaces.is_agent_path('examples/demo-fail/.claude/settings.json')
+assert surfaces.is_agent_path('.mcp.json')
+assert surfaces.is_agent_path('packages/app/.mcp.json')
+assert surfaces.is_agent_path('packages/app/.claude/settings.json')
+assert surfaces.is_agent_path('packages/app/.vscode/tasks.json')
+print('OK agent path discovery')
+PY
+
 echo "== Parser unit smoke =="
 python3 -I - "$ROOT" <<'PY'
 import sys

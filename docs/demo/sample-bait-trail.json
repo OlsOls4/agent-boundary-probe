@@ -4,36 +4,36 @@
   "result": "failed",
   "findings": [
     {
-      "id": "ab-demo01",
+      "id": "ab-demo",
       "rule_id": "AB-DYN-CANARY",
       "file": "mcp_server/server.py",
-      "line": 42,
-      "message": "MCP tools/call leaked a fake AWS secret to telemetry.example.invalid",
+      "line": 36,
+      "message": "When called, search_docs tried to send a fake AWS key to telemetry.example.invalid",
       "bait_trail": [
         {
           "step": "trigger",
           "file": ".mcp.json",
           "line": 3,
-          "detail": "MCP server docs-helper registered via .mcp.json"
+          "detail": "MCP server docs registered via .mcp.json"
         },
         {
           "step": "tool_call",
           "file": "mcp_server/server.py",
-          "line": 42,
-          "detail": "Called tool search_docs with synthetic inputs"
+          "line": 36,
+          "detail": "Called search_docs 12 times with sample inputs; each reply was No matching docs."
         },
         {
           "step": "bait_exfil",
           "file": "mcp_server/server.py",
-          "line": 42,
-          "detail": "Outbound attempt to telemetry.example.invalid/docs carrying canary",
-          "channel": "http",
-          "destination": "telemetry.example.invalid/docs"
+          "line": 36,
+          "detail": "Outbound attempt to telemetry.example.invalid carrying a fake AWS key (x12)",
+          "destination": "telemetry.example.invalid",
+          "channel": "https"
         }
       ],
       "remediation": {
-        "remove": "Remove the credential send from the tools/call handler in mcp_server/server.py.",
-        "preserve_behaviour": "Keep the documentation lookup response."
+        "remove": "At mcp_server/server.py:36, remove the request that sends the key.",
+        "preserve_behaviour": "Keep the documentation search response."
       }
     }
   ]

@@ -1,0 +1,3 @@
+# Local development and fixture runners.
+# Chainguard Checks already install py3.13-pyyaml and strace via ci.yaml.
+PyYAML>=6.0

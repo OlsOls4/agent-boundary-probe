@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import traceback
 from typing import Optional
@@ -114,6 +115,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
         return code
     except BaseException as exc:
+        message = str(exc)
+        if 'plan_sha256' in message:
+            print(
+                '::error::Manual run needs matching plan/base/head artifacts from the same plan; '
+                'plan_sha256 mismatch usually means a manual inventory plan was mixed with '
+                'detonate traces, or CHAINGUARD_BASE_REVISION / Base artifacts were omitted.',
+                flush=True,
+            )
         print(f'::error::agent-boundary-verify failed: {exc}', flush=True)
         traceback.print_exc()
         return 1
@@ -125,7 +134,12 @@ def cmd_fixture(args: argparse.Namespace) -> int:
     @param args Parsed CLI arguments.
     """
     os.environ['AB_LOCAL'] = '1'
-    out = args.out or os.path.join(args.fixture, '.ab-out')
+    # Keep runtime outputs out of the working tree so `git add -A` cannot pick them up.
+    if args.out:
+        out = args.out
+    else:
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.abspath(args.fixture)).strip('-')
+        out = os.path.join('/var/tmp', 'agent-boundary-out', safe)
     plan_dir = os.path.join(out, 'plan')
     base_dir = os.path.join(out, 'base')
     head_dir = os.path.join(out, 'head')
@@ -192,7 +206,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='cmd', required=True)
 
     p_plan = sub.add_parser('plan')
-    p_plan.add_argument('--out', default='.agent-boundary-plan')
+    p_plan.add_argument(
+        '--out',
+        default='/var/tmp/agent-boundary-out/plan' if os.environ.get('AB_LOCAL') == '1' else '.agent-boundary-plan',
+    )
     p_plan.add_argument('--cwd', default=None)
     p_plan.add_argument('--fixture-base', default=None)
     p_plan.add_argument('--fixture-head', default=None)
@@ -211,7 +228,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument('--plan', required=True)
     p_ver.add_argument('--base', required=True)
     p_ver.add_argument('--head', required=True)
-    p_ver.add_argument('--out', default='.agent-boundary-verify')
+    p_ver.add_argument(
+        '--out',
+        default='/var/tmp/agent-boundary-out/verify' if os.environ.get('AB_LOCAL') == '1' else '.agent-boundary-verify',
+    )
     p_ver.set_defaults(func=cmd_verify)
 
     p_fix = sub.add_parser('fixture')

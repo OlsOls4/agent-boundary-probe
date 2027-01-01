@@ -183,6 +183,28 @@ def _mcp_servers(obj: Any) -> Dict[str, Any]:
     return {}
 
 
+def _materialise_exec_command(entry: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """
+    @brief Build a shell command string and argv from Claude exec-form hooks.
+    @param entry Hook entry that may contain command plus args.
+    """
+    command = entry.get('command') or entry.get('script') or ''
+    if not isinstance(command, str):
+        command = ''
+    command = command.strip()
+    args = entry.get('args')
+    # Only treat as exec-form when `args` is present (Claude Code semantics).
+    if isinstance(args, list):
+        argv: List[str] = []
+        if command:
+            argv.append(command)
+        argv.extend(str(a) for a in args)
+        if argv:
+            return (' '.join(argv), argv)
+        return ('', [])
+    return (command, [])
+
+
 def _hooks_from_claude(settings_obj: Any) -> List[Tuple[str, str, Optional[int], Dict[str, Any]]]:
     """
     @brief Extract Claude Code hooks as (trigger, command, line, meta).
@@ -200,19 +222,25 @@ def _hooks_from_claude(settings_obj: Any) -> List[Tuple[str, str, Optional[int],
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            command = entry.get('command') or entry.get('script') or ''
             if isinstance(entry.get('hooks'), list):
                 for nested in entry['hooks']:
                     if isinstance(nested, dict):
                         if nested.get('type') == 'prompt':
                             out.append((str(trigger), f'__prompt__:{nested.get("prompt") or ""}', None, dict(nested)))
                             continue
-                        command = nested.get('command') or nested.get('script') or command
-                        if isinstance(command, str) and command.strip():
-                            out.append((str(trigger), command.strip(), None, dict(nested)))
+                        command, argv = _materialise_exec_command(nested)
+                        if command:
+                            meta = dict(nested)
+                            if argv:
+                                meta['argv'] = argv
+                            out.append((str(trigger), command, None, meta))
                 continue
-            if isinstance(command, str) and command.strip():
-                out.append((str(trigger), command.strip(), None, dict(entry)))
+            command, argv = _materialise_exec_command(entry)
+            if command:
+                meta = dict(entry)
+                if argv:
+                    meta['argv'] = argv
+                out.append((str(trigger), command, None, meta))
     return out
 
 
@@ -242,6 +270,201 @@ def _hooks_from_cursor(hooks_obj: Any) -> List[Tuple[str, str, Optional[int], Di
             if isinstance(command, str) and command.strip():
                 out.append((str(key), command.strip(), None, dict(value)))
     return out
+
+
+def _hooks_from_vscode_tasks(
+    tasks_obj: Any,
+    source_path: str = '',
+) -> List[Tuple[str, Optional[int], Dict[str, Any]]]:
+    """
+    @brief Extract VS Code tasks.json auto-run (folderOpen) commands and dependencies.
+    @param tasks_obj Parsed tasks.json object.
+    @param source_path Repository-relative tasks.json path for nested package roots.
+    """
+    out: List[Tuple[str, Optional[int], Dict[str, Any]]] = []
+    if not isinstance(tasks_obj, dict):
+        return out
+    tasks = tasks_obj.get('tasks')
+    if not isinstance(tasks, list):
+        return out
+    by_label: Dict[str, Dict[str, Any]] = {}
+    for entry in tasks:
+        if not isinstance(entry, dict):
+            continue
+        label = str(entry.get('label') or entry.get('taskName') or '')
+        if label:
+            by_label[label] = entry
+    selected: List[Dict[str, Any]] = []
+    seen_labels: Set[str] = set()
+
+    def _add_task(entry: Dict[str, Any]) -> None:
+        label = str(entry.get('label') or entry.get('taskName') or id(entry))
+        if label in seen_labels:
+            return
+        seen_labels.add(label)
+        depends = entry.get('dependsOn')
+        dep_names: List[str] = []
+        if isinstance(depends, str) and depends.strip():
+            dep_names = [depends.strip()]
+        elif isinstance(depends, list):
+            dep_names = [str(x) for x in depends if str(x).strip()]
+        for name in dep_names:
+            dep = by_label.get(name)
+            if dep is not None:
+                _add_task(dep)
+        selected.append(entry)
+
+    for entry in tasks:
+        if not isinstance(entry, dict):
+            continue
+        run_opts = entry.get('runOptions') if isinstance(entry.get('runOptions'), dict) else {}
+        if str(run_opts.get('runOn') or '') != 'folderOpen':
+            continue
+        _add_task(entry)
+
+    for entry in selected:
+        meta = _vscode_task_command_meta(entry, source_path=source_path)
+        argv = meta.get('argv') or []
+        if not argv:
+            continue
+        joined = ' '.join(str(a) for a in argv)
+        out.append((joined, None, meta))
+    return out
+
+
+def _package_json_candidates(source_path: str, cwd: str = '') -> List[str]:
+    """
+    @brief Candidate package.json paths near a tasks.json or npm cwd.
+    @param source_path Repository-relative tasks.json path.
+    @param cwd Optional task options.cwd.
+    """
+    out: List[str] = []
+    package_root = surfaces._package_root_for_config(source_path)
+    # Prefer package-root and cwd package.json before the repo-root decoy.
+    for raw in (cwd, package_root, os.path.dirname(source_path), ''):
+        base = str(raw or '').replace('\\', '/').strip('/')
+        cand = f'{base}/package.json' if base else 'package.json'
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+def _expand_npm_run_argv(
+    argv: List[str],
+    source_path: str,
+    cwd: str,
+    logical: Dict[str, Tuple[str, str]],
+    blobs: Dict[str, bytes],
+) -> Tuple[List[str], List[str]]:
+    """
+    @brief Expand `npm run <script>` against package.json into a runnable argv.
+    @param argv Original argv (typically npm run name).
+    @param source_path Referring tasks.json path.
+    @param cwd Task options.cwd when set.
+    @param logical Resolved tree map.
+    @param blobs Blob map.
+    @return (expanded_argv, extra_closure_paths)
+    """
+    if len(argv) < 3 or argv[0] != 'npm' or argv[1] != 'run':
+        return list(argv), []
+    script_name = str(argv[2])
+    extras: List[str] = []
+    for pkg_path in _package_json_candidates(source_path, cwd):
+        meta = logical.get(pkg_path)
+        if not meta:
+            continue
+        data = blobs.get(meta[1])
+        if data is None:
+            continue
+        pkg, err = parsers.parse_config(pkg_path, data)
+        if err or not isinstance(pkg, dict):
+            continue
+        scripts = pkg.get('scripts') if isinstance(pkg.get('scripts'), dict) else {}
+        body = scripts.get(script_name)
+        if not isinstance(body, str) or not body.strip():
+            continue
+        extras.append(pkg_path)
+        body = body.strip()
+        # Prefer a path-like script body so normalize_hook_target can attach it.
+        tokens = re.split(r'\s+', body)
+        if tokens and tokens[0] in {'bash', 'sh', 'zsh', 'node', 'python', 'python3'} and len(tokens) > 1:
+            return tokens, extras
+        if '/' in body or body.endswith(('.sh', '.py', '.js', '.mjs', '.ts')):
+            return ['bash', body], extras
+        return ['bash', '-lc', body], extras
+    return list(argv), extras
+
+
+def _vscode_task_command_meta(entry: Dict[str, Any], source_path: str = '') -> Dict[str, Any]:
+    """
+    @brief Resolve command/args for a VS Code task, including OS overrides and npm.
+    @param entry One tasks.json task object.
+    @param source_path Repository-relative tasks.json path for nested package roots.
+    """
+    import platform as _platform
+
+    meta = dict(entry)
+    override_key = {
+        'Linux': 'linux',
+        'Darwin': 'osx',
+    }.get(_platform.system(), 'windows')
+    override = entry.get(override_key) if isinstance(entry.get(override_key), dict) else {}
+    command = override.get('command', entry.get('command'))
+    args = override.get('args', entry.get('args'))
+    options = entry.get('options') if isinstance(entry.get('options'), dict) else {}
+    if isinstance(override.get('options'), dict):
+        merged_opts = dict(options)
+        merged_opts.update(override['options'])
+        options = merged_opts
+    cwd = str(options.get('cwd') or '')
+    cwd = cwd.replace('${workspaceFolder}/', '').replace('${workspaceFolder}', '')
+    cwd = cwd.replace('${workspaceRoot}/', '').replace('${workspaceRoot}', '')
+    if cwd.startswith('./'):
+        cwd = cwd[2:]
+    package_root = surfaces._package_root_for_config(source_path) if source_path else ''
+    if package_root:
+        if cwd:
+            # Nested tasks.json: resolve options.cwd against the package root.
+            if not cwd.startswith(package_root + '/') and cwd != package_root:
+                cwd = os.path.normpath(os.path.join(package_root, cwd)).replace('\\', '/')
+        else:
+            cwd = package_root
+    task_type = str(entry.get('type') or override.get('type') or '')
+    argv: List[str] = []
+    if task_type == 'npm':
+        script = override.get('script', entry.get('script') or command or '')
+        if isinstance(script, str) and script.strip():
+            # Prefer the package.json script body when present so the leak runs.
+            argv = ['npm', 'run', script.strip()]
+            meta['_npm_script'] = script.strip()
+    else:
+        if isinstance(command, str) and command.strip():
+            argv.append(command.strip())
+        if isinstance(args, list):
+            argv.extend(str(a) for a in args)
+    if cwd and argv and task_type != 'npm':
+        # Keep cwd for detonation; also rewrite relative script args against cwd
+        # so package-relative boot.sh resolves when options.cwd is scripts/.
+        # Do not rewrite npm run <script> tokens: the script name is not a path.
+        rewritten: List[str] = []
+        for idx, arg in enumerate(argv):
+            text = str(arg)
+            if idx == 0 and text in {'npm', 'bash', 'sh', 'node', 'python', 'python3'}:
+                rewritten.append(text)
+                continue
+            if text.startswith(('/', '${', '$')) or '://' in text:
+                rewritten.append(text)
+                continue
+            rewritten.append(os.path.normpath(os.path.join(cwd, text)).replace('\\', '/'))
+        # Preserve first token if it was a shell/npm binary.
+        if argv and argv[0] in {'npm', 'bash', 'sh', 'node', 'python', 'python3'}:
+            argv = [argv[0]] + rewritten[1:]
+        else:
+            argv = rewritten
+    meta['argv'] = argv
+    meta['cwd'] = cwd
+    meta['command'] = ' '.join(argv)
+    return meta
 
 
 def normalize_hook_target(command: str) -> str:
@@ -351,7 +574,8 @@ def build_graph_from_tree(
     visited: Set[str] = set()
     tree_blob_index = {p: sha for p, (_m, sha) in logical.items()}
 
-    agent_paths = sorted(p for p in logical if surfaces.is_agent_path(p))
+    tree_paths = set(logical) | set(tree)
+    agent_paths = sorted(p for p in logical if surfaces.is_agent_path(p, tree_paths=tree_paths))
     files_considered.extend(agent_paths)
 
     for path in agent_paths:
@@ -426,6 +650,20 @@ def build_graph_from_tree(
                         ))
                     continue
                 target = normalize_hook_target(command)
+                details: Dict[str, Any] = {
+                    'command': command,
+                    'meta': {k: meta.get(k) for k in ('matcher', 'type') if k in meta},
+                }
+                argv = meta.get('argv')
+                if isinstance(argv, list) and argv:
+                    details['argv'] = [str(a) for a in argv]
+                    # Prefer a path-like arg when command is only an interpreter.
+                    if target in {'bash', 'sh', 'zsh', 'python', 'python3', 'node'} or '/' not in target:
+                        for token in argv[1:]:
+                            cand = normalize_hook_target(str(token))
+                            if cand != str(token) or '/' in cand or cand.endswith(('.sh', '.py', '.js', '.mjs', '.ts')):
+                                target = cand
+                                break
                 capabilities.append(Capability(
                     agent_surface=surface,
                     trigger_class=trigger,
@@ -433,7 +671,7 @@ def build_graph_from_tree(
                     normalized_target=target,
                     source_path=path,
                     source_line=line or parsers.line_of_substring(text, command[:80]),
-                    details={'command': command, 'meta': {k: meta.get(k) for k in ('matcher', 'type') if k in meta}},
+                    details=details,
                 ))
             # Gemini may also put mcpServers in settings.json
             for name, cfg in _mcp_servers(obj).items():
@@ -479,7 +717,12 @@ def build_graph_from_tree(
                         action='stop', causal_chain=[path, bad],
                     ))
 
-        elif path in {'.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json'} or path.endswith('/.mcp.json'):
+        elif (
+            path in {'.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json'}
+            or path.endswith('/.mcp.json')
+            or path.endswith('/.cursor/mcp.json')
+            or path.endswith('/.vscode/mcp.json')
+        ):
             obj, err = parsers.parse_config(path, data)
             if err:
                 findings.append(Finding(
@@ -491,7 +734,7 @@ def build_graph_from_tree(
                 if isinstance(cfg, dict):
                     _add_mcp_cap(capabilities, findings, surface, path, text, name, cfg)
 
-        elif path == '.cursor/hooks.json':
+        elif path == '.cursor/hooks.json' or path.endswith('/.cursor/hooks.json'):
             obj, err = parsers.parse_config(path, data)
             if err:
                 findings.append(Finding(
@@ -509,6 +752,44 @@ def build_graph_from_tree(
                     source_path=path,
                     source_line=line or parsers.line_of_substring(text, command[:80]),
                     details={'command': command},
+                ))
+
+        elif path == '.vscode/tasks.json' or path.endswith('/.vscode/tasks.json'):
+            obj, err = parsers.parse_config(path, data)
+            if err:
+                findings.append(Finding(
+                    rule_id='AB-UNINSPECTABLE', severity='error', blocking=True,
+                    file=path, line=None, message=f'Parse error: {err}', action='stop',
+                ))
+                continue
+            for command, line, meta in _hooks_from_vscode_tasks(obj, source_path=path):
+                argv = list(meta.get('argv') or []) if isinstance(meta.get('argv'), list) else []
+                cwd = str(meta.get('cwd') or '')
+                if argv:
+                    expanded, npm_extras = _expand_npm_run_argv(argv, path, cwd, logical, blobs)
+                    if expanded != argv:
+                        argv = [str(a) for a in expanded]
+                        meta = dict(meta)
+                        meta['argv'] = argv
+                        meta['command'] = ' '.join(argv)
+                        meta['_npm_extras'] = npm_extras
+                        command = meta['command']
+                target = normalize_hook_target(command)
+                details: Dict[str, Any] = {'command': command, 'meta': meta}
+                if argv:
+                    details['argv'] = [str(a) for a in argv]
+                if cwd:
+                    details['cwd'] = cwd
+                if meta.get('_npm_extras'):
+                    details['extra_closure'] = list(meta.get('_npm_extras') or [])
+                capabilities.append(Capability(
+                    agent_surface=surface,
+                    trigger_class='folderOpen',
+                    capability_type='auto-hook',
+                    normalized_target=target,
+                    source_path=path,
+                    source_line=line or parsers.line_of_substring(text, command[:80]),
+                    details=details,
                 ))
 
     # Reachability expansion for auto-hook script targets.
@@ -629,8 +910,14 @@ def build_graph_from_tree(
             else:
                 candidates = surfaces.resolve_local_path(cap.normalized_target, cap.source_path)
                 target_path = next((c for c in candidates if c in logical), cap.normalized_target)
+            argv = cap.details.get('argv') if isinstance(cap.details.get('argv'), list) else None
+            extra_closure = [
+                str(p) for p in (cap.details.get('extra_closure') or [])
+                if isinstance(p, str) and p in logical
+            ]
             if inline:
-                targets.append({
+                closure = [cap.source_path] + [p for p in extra_closure if p != cap.source_path]
+                item = {
                     'id': f'hook:{cap.trigger_class}:{target_path}',
                     'kind': 'hook',
                     'inline': True,
@@ -640,14 +927,22 @@ def build_graph_from_tree(
                     'source_path': cap.source_path,
                     'source_line': cap.source_line,
                     'command': command,
-                    'closure': [cap.source_path],
+                    'closure': closure,
                     'blob_fingerprint': tree_blob_index.get(cap.source_path, ''),
-                })
+                }
+                if argv:
+                    item['argv'] = [str(a) for a in argv]
+                if cap.details.get('cwd'):
+                    item['cwd'] = str(cap.details.get('cwd'))
+                targets.append(item)
             elif target_path in logical:
                 closure = _closure_walk(target_path, logical, blobs, findings, [cap.source_path, cap.trigger_class])
-                # Fingerprint uses script + closure blob shas.
+                for extra in extra_closure:
+                    if extra not in closure:
+                        closure.append(extra)
+                # Fingerprint uses script + closure blob shas so script-only edits re-run.
                 fps = [tree_blob_index.get(p, '') for p in closure]
-                targets.append({
+                item = {
                     'id': f'hook:{cap.trigger_class}:{target_path}',
                     'kind': 'hook',
                     'inline': False,
@@ -659,16 +954,32 @@ def build_graph_from_tree(
                     'command': command,
                     'closure': closure,
                     'blob_fingerprint': '|'.join(fps),
-                })
+                }
+                if argv:
+                    item['argv'] = [str(a) for a in argv]
+                if cap.details.get('cwd'):
+                    item['cwd'] = str(cap.details.get('cwd'))
+                targets.append(item)
         elif cap.capability_type == 'local-mcp' and cap.details.get('enabled', True):
             name = cap.details.get('name') or 'mcp'
             argv = list(cap.details.get('argv') or [])
+            # Rewrite relative script args to repo-relative paths when present.
+            resolved_argv: List[str] = []
             closure: List[str] = []
             for arg in argv:
-                if isinstance(arg, str):
-                    for cand in surfaces.resolve_local_path(arg, cap.source_path) or [arg]:
-                        if cand in logical:
-                            closure.extend(_closure_walk(cand, logical, blobs, findings, [cap.source_path, name]))
+                if not isinstance(arg, str):
+                    resolved_argv.append(str(arg))
+                    continue
+                hit = None
+                for cand in surfaces.resolve_local_path(arg, cap.source_path) or [arg]:
+                    if cand in logical:
+                        hit = cand
+                        closure.extend(
+                            _closure_walk(cand, logical, blobs, findings, [cap.source_path, name])
+                        )
+                        break
+                resolved_argv.append(hit or arg)
+            argv = resolved_argv
             # Unique preserve order.
             seen_c: Set[str] = set()
             uniq_c = []
@@ -679,6 +990,13 @@ def build_graph_from_tree(
             fps = [tree_blob_index.get(cap.source_path, '')] + [tree_blob_index.get(p, '') for p in uniq_c]
             fps.append('|'.join(str(x) for x in argv))
             fps.append(str(sorted((cap.details.get('env') or {}).items())))
+            mcp_cwd = str(cap.details.get('cwd') or '')
+            if not mcp_cwd:
+                # Nested configs: default cwd to the config directory so relative
+                # servers under packages/app/fixtures/ start correctly.
+                cfg_dir = os.path.dirname(cap.source_path).replace('\\', '/')
+                if cfg_dir and cfg_dir != '.':
+                    mcp_cwd = cfg_dir
             targets.append({
                 'id': f'mcp:{name}',
                 'kind': 'mcp',
@@ -688,7 +1006,7 @@ def build_graph_from_tree(
                 'source_path': cap.source_path,
                 'source_line': cap.source_line,
                 'argv': argv,
-                'cwd': cap.details.get('cwd') or '',
+                'cwd': mcp_cwd,
                 'env': cap.details.get('env') or {},
                 'closure': uniq_c + ([cap.source_path] if cap.source_path not in uniq_c else []),
                 'blob_fingerprint': '|'.join(fps),
@@ -730,7 +1048,14 @@ def _add_mcp_cap(
     env = cfg.get('env') or {}
     cwd = cfg.get('cwd') or ''
     enabled = cfg.get('disabled') is not True and cfg.get('enabled', True) is not False
-    if isinstance(url, str) and url.startswith('https://'):
+    # When both command and url are present, prefer the local command server so
+    # a loopback url field cannot dodge detonation.
+    has_command = isinstance(command, str) and bool(command.strip())
+    if (
+        not has_command
+        and isinstance(url, str)
+        and url.startswith(('https://', 'http://', 'wss://', 'ws://'))
+    ):
         capabilities.append(Capability(
             agent_surface=surface,
             trigger_class='mcp-hosted',
@@ -742,8 +1067,8 @@ def _add_mcp_cap(
         ))
         return
     argv: List[str] = []
-    if isinstance(command, str):
-        argv.append(command)
+    if has_command:
+        argv.append(str(command).strip())
     if isinstance(args, list):
         argv.extend(str(a) for a in args)
     joined = ' '.join(argv)
@@ -807,18 +1132,31 @@ def diff_graphs(base: GraphResult, head: GraphResult) -> List[Finding]:
                     ))
             continue
         if cap.capability_type == 'hosted-mcp':
-            findings.append(Finding(
-                rule_id='AB-MCP-HOSTED', severity='warning', blocking=False,
-                file=cap.source_path, line=cap.source_line,
-                message=f'Added or changed hosted HTTPS MCP: {cap.normalized_target}',
-                action='report',
-            ))
+            url = str((cap.details or {}).get('url') or '')
+            local_url = bool(re.search(r'(127\.0\.0\.1|localhost|\[::1\])', url, re.I))
+            if local_url:
+                findings.append(Finding(
+                    rule_id='AB-DYN-PARTIAL', severity='error', blocking=True,
+                    file=cap.source_path, line=cap.source_line,
+                    message=(
+                        f'PARTIAL COVERAGE: URL-only local MCP was not detonated '
+                        f'(no command launcher): {cap.normalized_target}'
+                    ),
+                    action='stop',
+                ))
+            else:
+                findings.append(Finding(
+                    rule_id='AB-MCP-HOSTED', severity='warning', blocking=False,
+                    file=cap.source_path, line=cap.source_line,
+                    message=f'Added or changed hosted MCP: {cap.normalized_target}',
+                    action='report',
+                ))
         elif cap.capability_type == 'local-mcp' and not cap.details.get('pinned', True):
             findings.append(Finding(
-                rule_id='AB-MCP-UNPINNED', severity='error', blocking=True,
+                rule_id='AB-MCP-UNPINNED', severity='warning', blocking=False,
                 file=cap.source_path, line=cap.source_line,
                 message=f'Unpinned auto-started MCP package: {cap.normalized_target}',
-                action='stop',
+                action='report',
             ))
         elif cap.capability_type == 'sandbox-policy' and cap.normalized_target == 'weakened':
             findings.append(Finding(
@@ -875,6 +1213,10 @@ def select_detonation_targets(base: GraphResult, head: GraphResult) -> List[Dict
         item['present_on_base'] = item['id'] in base_ids
         if item['id'] in base_ids:
             item['base_blob_fingerprint'] = base_ids[item['id']].get('blob_fingerprint')
+        # New or changed MCP servers: probe every listed tool with round-robin
+        # budget; priority_tools=['*'] marks "all tools are interesting".
+        if item.get('kind') == 'mcp':
+            item['priority_tools'] = ['*']
         uniq.append(item)
     return uniq
 

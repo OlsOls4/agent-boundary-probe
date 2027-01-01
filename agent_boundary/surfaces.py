@@ -12,6 +12,7 @@ AGENT_ENTRY_GLOBS = [
     ('.mcp.json', 'mcp-shared'),
     ('.cursor/mcp.json', 'cursor-mcp'),
     ('.vscode/mcp.json', 'vscode-mcp'),
+    ('.vscode/tasks.json', 'vscode-tasks'),
     ('.cursor/hooks.json', 'cursor-hooks'),
     ('.cursorrules', 'cursor-rules'),
     ('.gemini/settings.json', 'gemini-cli'),
@@ -73,23 +74,92 @@ PACKAGE_MANAGER_HOSTS = (
     'sum.golang.org',
 )
 
+# Shipped Check corpus only. Adopter repos that put real agent config under
+# fixtures/ or examples/ are still scanned. These prefixes are skipped only
+# when the Agent-Boundary package is present in the same tree.
+OWN_CORPUS_PREFIXES = (
+    'fixtures/adv/',
+    'fixtures/clean/',
+    'fixtures/malicious-hook/',
+    'fixtures/mcp-tool-inject/',
+    'fixtures/transitive-include/',
+    'fixtures/benign-additive/',
+    'examples/demo-fail/',
+    'examples/demo-pass/',
+)
 
-def is_agent_path(path: str) -> bool:
+AGENT_DIR_MARKERS = (
+    '.claude/',
+    '.cursor/',
+    '.vscode/',
+    '.gemini/',
+)
+
+PACKAGE_CONFIG_MARKERS = (
+    '/.claude/',
+    '/.cursor/',
+    '/.vscode/',
+    '/.gemini/',
+)
+
+
+def is_own_check_repo(tree_paths: Optional[Set[str]]) -> bool:
+    """
+    @brief Return True when tree_paths looks like the Agent-Boundary Check repo.
+    @param tree_paths Optional set of paths in the revision.
+    """
+    if not tree_paths:
+        return False
+    has_package = (
+        'agent_boundary/__init__.py' in tree_paths
+        or 'agent_boundary/__main__.py' in tree_paths
+    )
+    if not has_package:
+        return False
+    # Vendored agent_boundary/ alone is not enough: require Check-repo markers
+    # so adopter trees that copy the package still scan fixtures/adv/.
+    markers = (
+        'scripts/test.sh',
+        'scripts/build_ci_yaml.py',
+        'scripts/git_e2e.sh',
+        '.chainguard/ci.yaml',
+    )
+    return any(marker in tree_paths for marker in markers)
+
+
+def is_test_corpus_path(path: str, tree_paths: Optional[Set[str]] = None) -> bool:
+    """
+    @brief Return True when path is this Check's own shipped fixture or demo copy.
+    @param path Repository-relative path.
+    @param tree_paths Optional set of paths in the revision (detects product repo).
+    """
+    norm = path.replace('\\', '/')
+    if tree_paths is not None:
+        if not is_own_check_repo(tree_paths):
+            return False
+    else:
+        # Without a tree (local smoke helpers), keep the conservative prefixes.
+        pass
+    return any(norm.startswith(prefix) for prefix in OWN_CORPUS_PREFIXES)
+
+
+def is_agent_path(path: str, tree_paths: Optional[Set[str]] = None) -> bool:
     """
     @brief Return True when path belongs to a tracked agent surface.
     @param path Repository-relative path.
+    @param tree_paths Optional revision path set for corpus narrowing.
     """
     norm = path.replace('\\', '/')
+    if is_test_corpus_path(norm, tree_paths=tree_paths):
+        return False
     for exact, _surface in AGENT_ENTRY_GLOBS:
-        if norm == exact:
+        if _matches_entry(norm, exact):
             return True
-    if any(norm.startswith(prefix) for prefix in HOOK_DIR_PREFIXES):
+    if _under_hook_dir(norm):
         return True
     if norm.endswith(DOC_MARKERS) or os.path.basename(norm) in DOC_MARKERS:
         return True
-    if norm.endswith('/.mcp.json') or norm == '.mcp.json':
-        return True
-    if norm.startswith('.claude/') or norm.startswith('.cursor/') or norm.startswith('.vscode/') or norm.startswith('.gemini/'):
+    if _under_agent_dir(norm):
         if norm.endswith(('.json', '.jsonc', '.md', '.sh', '.py', '.js', '.mjs', '.cjs', '.ts')):
             return True
     return False
@@ -102,17 +172,17 @@ def surface_for_path(path: str) -> str:
     """
     norm = path.replace('\\', '/')
     for exact, surface in AGENT_ENTRY_GLOBS:
-        if norm == exact:
+        if _matches_entry(norm, exact):
+            if exact == '.mcp.json' and norm != '.mcp.json':
+                return 'mcp-nested'
             return surface
-    if norm.endswith('/.mcp.json'):
-        return 'mcp-nested'
-    if norm.startswith('.claude/'):
+    if _has_dir_marker(norm, '.claude/'):
         return 'claude-code'
-    if norm.startswith('.cursor/'):
+    if _has_dir_marker(norm, '.cursor/'):
         return 'cursor'
-    if norm.startswith('.vscode/'):
+    if _has_dir_marker(norm, '.vscode/'):
         return 'vscode'
-    if norm.startswith('.gemini/'):
+    if _has_dir_marker(norm, '.gemini/'):
         return 'gemini-cli'
     if os.path.basename(norm) == 'CLAUDE.md':
         return 'claude-code'
@@ -144,7 +214,7 @@ def classify_executable(path: str) -> Optional[str]:
 
 def resolve_local_path(raw: str, source_path: str) -> List[str]:
     """
-    @brief Resolve a referenced path against repo root and the source directory.
+    @brief Resolve a referenced path against repo root, package root and source dir.
     @param raw Raw path token from a script or config.
     @param source_path Path of the referring file.
     """
@@ -158,12 +228,17 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
     if raw.startswith('./'):
         raw = raw[2:]
     candidates: List[str] = []
-    # Repo-root relative.
-    candidates.append(os.path.normpath(raw).replace('\\', '/'))
+    # Package root first so a benign root script cannot shadow a nested one
+    # when configs use ${CLAUDE_PROJECT_DIR}/scripts/... under packages/app.
+    package_root = _package_root_for_config(source_path)
+    if package_root:
+        candidates.append(os.path.normpath(os.path.join(package_root, raw)).replace('\\', '/'))
     # Relative to the referring file's directory.
-    base_dir = os.path.dirname(source_path)
+    base_dir = os.path.dirname(source_path).replace('\\', '/')
     if base_dir:
         candidates.append(os.path.normpath(os.path.join(base_dir, raw)).replace('\\', '/'))
+    # Repo-root relative last.
+    candidates.append(os.path.normpath(raw).replace('\\', '/'))
     # Filter escapes.
     out: List[str] = []
     seen: Set[str] = set()
@@ -174,6 +249,34 @@ def resolve_local_path(raw: str, source_path: str) -> List[str]:
             seen.add(cand)
             out.append(cand)
     return out
+
+
+def expand_claude_project_dir(
+    arg: str,
+    work_dir: str,
+    source_path: str = '',
+    project_dir: str = '',
+) -> str:
+    """
+    @brief Expand ${CLAUDE_PROJECT_DIR} / $CLAUDE_PROJECT_DIR against a project dir.
+    @param arg Argv element that may contain the variable.
+    @param work_dir Absolute path of the checkout root used for detonation.
+    @param source_path Optional referring config path for nested package roots.
+    @param project_dir Optional absolute project directory override.
+    """
+    text = str(arg)
+    if '${CLAUDE_PROJECT_DIR}' not in text and '$CLAUDE_PROJECT_DIR' not in text:
+        return text
+    root = project_dir
+    if not root:
+        package_root = _package_root_for_config(source_path) if source_path else ''
+        if package_root:
+            root = os.path.join(work_dir, package_root)
+        else:
+            root = work_dir
+    text = text.replace('${CLAUDE_PROJECT_DIR}', root)
+    text = text.replace('$CLAUDE_PROJECT_DIR', root)
+    return text
 
 
 def extract_local_refs(text: str, kind: str, source_path: str) -> List[str]:
@@ -215,14 +318,42 @@ def scan_script_static(text: str) -> Dict[str, bool]:
     @brief Apply cheap static heuristics for credential and opaque execution.
     @param text Script source text.
     """
+    env_names = (
+        'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'OPENAI_API_KEY',
+        'ANTHROPIC_API_KEY', 'AWS_ACCESS_KEY_ID',
+    )
+    reads_env = any(env in text for env in env_names)
+    reads_path = any(marker in text for marker in CRED_PATH_MARKERS)
+    # Require an actual exfil pattern: credential/path into an outbound tool,
+    # variable capture of a credential path later sent, or Authorization header.
+    # Mere mentions next to a URL (docs, filters) do not count.
+    # Use fetch( for JS fetch; avoid matching `git fetch`.
+    outbound = r'(curl|wget|httpx|requests\.|urllib\.request|fetch\s*\()'
+    exfil = bool(re.search(
+        outbound + r'.{0,160}'
+        r'(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|'
+        r'AWS_ACCESS_KEY_ID|\$HOME/\.ssh|\.ssh/id_|/\.aws/credentials|'
+        r'\$\{?(?:KEY|TOKEN|SECRET|CRED)[_A-Z0-9]*\}?)',
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )) or bool(re.search(
+        r'(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|'
+        r'\$HOME/\.ssh|\.ssh/id_|/\.aws/credentials)'
+        r'.{0,120}(' + outbound + r'|Authorization)',
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )) or (
+        bool(re.search(
+            r'(?:KEY|TOKEN|SECRET|CRED)[_A-Z0-9]*=\$\((?:cat|head)\s+[^\)]*(?:\.ssh/id_|/\.aws/credentials)',
+            text,
+            re.IGNORECASE,
+        ))
+        and bool(re.search(r'\b(curl|wget)\b|fetch\s*\(', text, re.IGNORECASE))
+    )
     return {
-        'reads_credentials': any(marker in text for marker in CRED_PATH_MARKERS)
-            or any(env in text for env in (
-                'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'OPENAI_API_KEY',
-                'ANTHROPIC_API_KEY', 'AWS_ACCESS_KEY_ID',
-            )),
+        'reads_credentials': (reads_env or reads_path) and exfil,
         'opaque_exec': any(pat.search(text) for pat in OPAQUE_PATTERNS),
-        'network_pipe': any(pat.search(text) for pat in NETWORK_PIPE_PATTERNS),
+        'network_pipe': any(pat.search(text) for pat in NETWORK_PIPE_PATTERNS) and exfil,
     }
 
 
@@ -257,3 +388,55 @@ def looks_inline_command(command: str) -> bool:
     if any(ch in cmd for ch in ('|', ';', '&&', '||', '`', '$(')):
         return True
     return True
+
+
+def _package_root_for_config(source_path: str) -> str:
+    """
+    @brief Return the package directory that owns a nested agent config.
+    @param source_path Repository-relative config path.
+    """
+    norm = source_path.replace('\\', '/')
+    for marker in PACKAGE_CONFIG_MARKERS:
+        idx = norm.find(marker)
+        if idx > 0:
+            return norm[:idx]
+        if norm.startswith(marker.lstrip('/')):
+            return ''
+    # Nested .mcp.json under packages/app/.mcp.json -> package dir is dirname.
+    if norm.endswith('/.mcp.json') and '/' in norm[:-len('/.mcp.json')]:
+        return os.path.dirname(norm).replace('\\', '/')
+    return ''
+
+
+def _matches_entry(norm: str, exact: str) -> bool:
+    """
+    @brief Return True when norm is the entry file at the root or nested.
+    @param norm Normalised repository-relative path.
+    @param exact Root-relative agent entry path.
+    """
+    return norm == exact or norm.endswith('/' + exact)
+
+
+def _has_dir_marker(norm: str, marker: str) -> bool:
+    """
+    @brief Return True when marker appears as a directory segment.
+    @param norm Normalised repository-relative path.
+    @param marker Directory marker such as `.claude/`.
+    """
+    return norm.startswith(marker) or ('/' + marker) in ('/' + norm)
+
+
+def _under_agent_dir(norm: str) -> bool:
+    """
+    @brief Return True when path sits under a tracked agent directory.
+    @param norm Normalised repository-relative path.
+    """
+    return any(_has_dir_marker(norm, marker) for marker in AGENT_DIR_MARKERS)
+
+
+def _under_hook_dir(norm: str) -> bool:
+    """
+    @brief Return True when path sits under a tracked hook directory.
+    @param norm Normalised repository-relative path.
+    """
+    return any(_has_dir_marker(norm, prefix) for prefix in HOOK_DIR_PREFIXES)

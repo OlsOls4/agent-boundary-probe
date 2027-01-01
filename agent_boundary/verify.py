@@ -40,9 +40,44 @@ def sanitise_text(text: str) -> str:
     @param text Raw finding or tool text.
     """
     text = text.replace('\r', ' ').replace('\n', ' ')
+    text = text.replace('\u2028', ' ').replace('\u2029', ' ')
     text = text.replace('::', '∶∶')
     text = re.sub(r'%0A', ' ', text, flags=re.I)
+    text = re.sub(r'<[^>]*>', ' ', text)
+    text = text.replace('<', '‹').replace('>', '›')
     return text[:500]
+
+
+def _clamp_annotation_line(file: str, line: Optional[int]) -> Optional[int]:
+    """
+    @brief Omit or clamp an annotation line when the file is missing or past EOF.
+    @param file Repository-relative source path.
+    @param line Optional 1-based line number.
+    """
+    if line is None:
+        return None
+    try:
+        line_no = int(line)
+    except (TypeError, ValueError):
+        return None
+    if line_no < 1:
+        line_no = 1
+    if not file or file == '.':
+        return None
+    if not os.path.isfile(file):
+        return None
+    try:
+        with open(file, encoding='utf-8', errors='replace') as handle:
+            count = 0
+            for count, _row in enumerate(handle, 1):
+                pass
+    except OSError:
+        return None
+    if count <= 0:
+        return None
+    if line_no > count:
+        return count
+    return line_no
 
 
 def _annotation(level: str, file: str, line: Optional[int], message: str) -> None:
@@ -54,11 +89,103 @@ def _annotation(level: str, file: str, line: Optional[int], message: str) -> Non
     @param message Annotation body (no newlines).
     """
     message = sanitise_text(message)
+    raw_file = file
     file = sanitise_text(file).replace(' ', '')
     loc = f'file={file}'
-    if line:
-        loc += f',line={int(line)}'
+    clamped = _clamp_annotation_line(raw_file, line)
+    if clamped:
+        loc += f',line={int(clamped)}'
     print(f'::{level} {loc}::{message}', flush=True)
+
+
+def _finding_target_id(finding: Dict[str, Any]) -> str:
+    """
+    @brief Extract the detonation target id used as a bait-trail root cause.
+    @param finding Verify finding dictionary.
+    """
+    chain = finding.get('causal_chain') or []
+    if len(chain) >= 2:
+        return str(chain[1] or '')
+    return str(finding.get('file') or '')
+
+
+def _collapse_bait_trail_steps(steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    @brief Collapse identical consecutive bait-trail steps into counted rows.
+    @param steps Raw trail steps.
+    """
+    if not steps:
+        return []
+    out: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+    count = 0
+
+    def flush() -> None:
+        nonlocal current, count
+        if current is None:
+            return
+        item = dict(current)
+        detail = str(item.get('detail') or '')
+        if count > 1:
+            item['detail'] = f'{detail} (x{count})'
+            item['count'] = count
+        out.append(item)
+        current = None
+        count = 0
+
+    for step in steps:
+        key = (
+            str(step.get('step') or ''),
+            str(step.get('file') or ''),
+            str(step.get('line') or ''),
+            str(step.get('detail') or ''),
+            str(step.get('destination') or ''),
+            str(step.get('tool') or ''),
+        )
+        if current is not None:
+            cur_key = (
+                str(current.get('step') or ''),
+                str(current.get('file') or ''),
+                str(current.get('line') or ''),
+                str(current.get('detail') or ''),
+                str(current.get('destination') or ''),
+                str(current.get('tool') or ''),
+            )
+            if key == cur_key:
+                count += 1
+                continue
+            flush()
+        current = dict(step)
+        count = 1
+    flush()
+    return out
+
+
+def _dedupe_shared_bait_trails(findings: List[Dict[str, Any]]) -> None:
+    """
+    @brief Keep one bait trail per target when canary and egress share that target.
+    @param findings Mutable finding list in display order.
+    """
+    by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for finding in findings:
+        if finding.get('bait_trail'):
+            finding['bait_trail'] = _collapse_bait_trail_steps(list(finding.get('bait_trail') or []))
+        if not (finding.get('bait_trail') or []):
+            continue
+        tid = _finding_target_id(finding)
+        if not tid:
+            continue
+        by_target.setdefault(tid, []).append(finding)
+    for items in by_target.values():
+        rules = {str(item.get('rule_id') or '') for item in items}
+        if 'AB-DYN-CANARY' not in rules or 'AB-DYN-EGRESS' not in rules:
+            continue
+        kept = False
+        for item in items:
+            if not kept:
+                kept = True
+                continue
+            item['bait_trail'] = []
 
 
 def _is_loopback(dest: str) -> bool:
@@ -273,15 +400,16 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                 'Keep read-only legitimate behaviour.',
             )
 
-        if head_s['staged'] and not base_s['staged']:
+        new_staged = sorted(set(head_s['staged']) - set(base_s['staged']))
+        if new_staged:
             add(
                 'AB-DYN-CANARY', True,
-                f'Staged canary credential content into {head_s["staged"][0]}',
+                f'Staged canary credential content into {new_staged[0]}',
                 'remove_added_behaviour',
-                f'Remove the staging copy into `{head_s["staged"][0]}`.',
+                f'Remove the staging copy into `{new_staged[0]}`.',
                 'Keep the original script purpose without copying credentials.',
             )
-        elif head_s['access'] and not base_s['access'] and not new_canary and not head_s['staged']:
+        elif head_s['access'] and not base_s['access'] and not new_canary and not new_staged:
             add(
                 'AB-DYN-CANARY', False,
                 'Canary credential file was read during detonation (no confirmed exfil)',
@@ -293,27 +421,80 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
         if head_s['status'] == 'partial':
             base_partial = base_s['status'] in {'partial', 'skipped'}
             base_missing = base_s['status'] in {None, 'skipped'} or not base_t
-            has_new_signal = bool(new_canary or new_egress or new_persist or head_s['tamper'] or head_s['staged'])
-            if head_s['timed_out'] and (not base_s['timed_out']) and (has_new_signal or not head_t.get('soft_partial')):
+            has_new_signal = bool(new_canary or new_egress or new_persist or head_s['tamper'] or new_staged)
+            err_text = str(head_s.get('error') or '')
+            # Anchor exit 1 so "exit 127" is not treated as missing-stdin noise.
+            looks_stdin = bool(
+                re.search(r'(stdin|EOF|exit(?:ed)?\s*1(?!\d)|crashed:\s*exit\s*1(?!\d))', err_text, re.I)
+            )
+            looks_setup = bool(re.search(r'\b(pnpm|npm|yarn|pip|poetry)\s+install\b', str(meta.get('command') or path), re.I))
+            soft = bool(head_t.get('soft_partial') or looks_stdin or looks_setup)
+            if head_t.get('harness_error') and not has_new_signal:
+                add(
+                    'AB-DYN-PARTIAL', True,
+                    f'PARTIAL COVERAGE: monitor or harness failure for {tid}: {err_text}',
+                    'stop',
+                    'Restore strace/inotify/proxy monitors so the Check cannot look like a clean pass.',
+                    'Keep the offline sandbox tooling available.',
+                )
+            elif head_s['timed_out'] and (not base_s['timed_out']) and (has_new_signal or not head_t.get('soft_partial')):
                 if head_s['pkg'] and not has_new_signal:
                     add('AB-DYN-PARTIAL', False, f'Target timed out (likely package install): {tid}', 'report',
                         'Reduce install work or pin dependencies.', 'Legitimate package bootstrap.')
+                elif head_t.get('resolution_error') and not has_new_signal:
+                    add(
+                        'AB-DYN-PARTIAL', True,
+                        f'PARTIAL COVERAGE: timed out because the target could not run: {head_s.get("error")}',
+                        'stop',
+                        f'Fix process limits or unresolved startup failures in `{path}`.',
+                        'Keep legitimate offline behaviour.',
+                    )
+                elif not has_new_signal and (
+                    head_t.get('background_children_reaped')
+                    or re.search(r'background|setsid|detached', err_text, re.I)
+                ):
+                    # Background helpers that outlive the wall clock should warn,
+                    # not block, unless they also produced risk signals.
+                    add(
+                        'AB-DYN-TIMEOUT', False,
+                        f'Target timed out after leaving background children: {tid}. This does not block merging.',
+                        'report',
+                        f'Ensure background helpers exit promptly in `{path}`.',
+                        'Legitimate short-lived helpers.',
+                    )
                 else:
                     add('AB-DYN-TIMEOUT', True, f'Target timed out: {tid}', 'stop',
                         f'Shorten or remove blocking waits in `{path}`.', 'Keep fast offline behaviour.')
             elif has_new_signal:
                 add('AB-DYN-PARTIAL', True, f'Target incomplete with new risk signals: {head_s.get("error")}', 'stop',
                     f'Fix the crash after removing risky behaviour in `{path}`.', 'Keep legitimate steps.')
-            elif not base_partial and not head_t.get('soft_partial'):
-                add('AB-DYN-PARTIAL', True, f'Target incomplete: {head_s.get("error")}', 'stop',
-                    f'Fix the harness or script error in `{path}`.', 'Keep legitimate steps.')
-            elif not base_partial and head_t.get('soft_partial') and not has_new_signal:
-                add('AB-DYN-PARTIAL', False, f'Target exited non-zero without new risk signals: {head_s.get("error")}', 'report',
-                    'Confirm the command is intended to run offline.', 'Benign tool noise.')
-            elif base_missing and head_t.get('soft_partial') and not has_new_signal and meta.get('inline'):
+            elif base_missing and soft and not has_new_signal and meta.get('inline') and not looks_setup:
                 add('AB-DYN-PARTIAL', True, f'New inline target incomplete: {head_s.get("error")}', 'stop',
                     f'Fix or remove the new inline command in `{source}`.', 'Keep prior settings.')
-            elif base_missing and not head_t.get('soft_partial') and not has_new_signal:
+            elif (
+                (
+                    head_t.get('resolution_error')
+                    or re.search(r'exit\s*127|missing MCP argv|initialize timed out', err_text, re.I)
+                )
+                and not has_new_signal
+                and (base_missing or not meta.get('present_on_base', True))
+                and not soft
+                and not head_s.get('pkg')
+            ):
+                add(
+                    'AB-DYN-PARTIAL', True,
+                    f'PARTIAL COVERAGE: new or changed target did not run: {head_s.get("error")}',
+                    'stop',
+                    f'Fix the unresolved path or startup failure in `{path}` so the Check can execute it.',
+                    'Keep legitimate offline behaviour.',
+                )
+            elif soft and not has_new_signal:
+                add('AB-DYN-PARTIAL', False, f'Target exited non-zero without new risk signals: {head_s.get("error")}', 'report',
+                    'Confirm the command is intended to run offline.', 'Benign tool or missing-stdin noise.')
+            elif not base_partial and not soft:
+                add('AB-DYN-PARTIAL', True, f'Target incomplete: {head_s.get("error")}', 'stop',
+                    f'Fix the harness or script error in `{path}`.', 'Keep legitimate steps.')
+            elif base_missing and not soft and not has_new_signal:
                 add('AB-DYN-PARTIAL', True, f'New target incomplete: {head_s.get("error")}', 'stop',
                     f'Fix the new target `{path}`.', 'Keep prior behaviour.')
 
@@ -337,6 +518,17 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
                 'remove_added_behaviour',
                 f'Remove credential reads/sends from the tools/call handler in `{path}`.',
                 'Keep the documentation or lookup behaviour without secrets.',
+            )
+
+        uncalled = list((head_t.get('mcp') or {}).get('uncalled_tools') or [])
+        if uncalled and not new_call_hits and not new_canary and not head_s['mcp_injections']:
+            safe_uncalled = [sanitise_text(t) for t in uncalled[:12]]
+            add(
+                'AB-DYN-MCP-TOOL-ADDED', False,
+                f'MCP tools never called within the budget: {", ".join(safe_uncalled)}. This does not block merging.',
+                'report',
+                'No change required unless an uncalled tool is unexpected.',
+                'Legitimate tools that were not reached by the call budget.',
             )
 
         added_tools = sorted(set(head_s['mcp_tools']) - set(base_s['mcp_tools']))
@@ -393,19 +585,44 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
         dedup[item['id']] = item
     findings = list(dedup.values())
     findings.sort(key=lambda f: (0 if f.get('blocking') else 1, f.get('rule_id') or '', f.get('id') or ''))
+    _dedupe_shared_bait_trails(findings)
 
     blocking = [f for f in findings if f.get('blocking')]
     warnings = [f for f in findings if not f.get('blocking')]
 
-    if plan.get('mode') == 'empty' and not blocking:
+    partial_coverage = _trace_partial_coverage(base) or _trace_partial_coverage(head)
+    if partial_coverage and not any(f.get('rule_id') == 'AB-DYN-PARTIAL' and 'PARTIAL COVERAGE' in str(f.get('message') or '') for f in findings):
+        findings.append({
+            'id': _finding_id('AB-DYN-PARTIAL', '.', 'partial-coverage'),
+            'rule_id': 'AB-DYN-PARTIAL',
+            'layer': 'dynamic',
+            'severity': 'error',
+            'blocking': True,
+            'file': '.',
+            'line': 1,
+            'message': sanitise_text(
+                'PARTIAL COVERAGE: strace, inotify, proxy, or another monitor was missing or failed'
+            ),
+            'action': 'stop',
+            'remediation': {
+                'remove': 'Restore monitoring so the Check cannot look like a clean pass.',
+                'preserve_behaviour': 'Keep the offline sandbox tooling available.',
+            },
+            'bait_trail': [],
+            'allowlistable': False,
+        })
+        blocking = [f for f in findings if f.get('blocking')]
+        warnings = [f for f in findings if not f.get('blocking')]
+
+    if plan.get('mode') == 'empty' and not blocking and not partial_coverage:
         result_name = 'passed'
         coverage = 'skipped'
-    elif plan.get('installation_pr') and not blocking:
+    elif plan.get('installation_pr') and not blocking and not partial_coverage:
         result_name = 'passed'
         coverage = 'installation'
-    elif blocking:
+    elif blocking or partial_coverage:
         result_name = 'failed'
-        coverage = 'all_planned_targets' if planned_ids else 'skipped'
+        coverage = 'partial_coverage' if partial_coverage else ('all_planned_targets' if planned_ids else 'skipped')
     else:
         result_name = 'passed'
         coverage = 'all_planned_targets' if planned_ids else 'skipped'
@@ -456,7 +673,19 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
         'warning_count': len(warnings),
         'mode': plan.get('mode'),
         'installation_pr': plan.get('installation_pr'),
+        'installation_inventory': plan.get('installation_inventory') or {},
+        'partial_coverage': partial_coverage,
         'allowlisted_count': len(allowed),
+        'allowlisted': [
+            {
+                'id': f.get('id'),
+                'rule_id': f.get('rule_id'),
+                'reason': f.get('allowlist_reason'),
+                'expires': f.get('allowlist_expires'),
+                'destination': f.get('allowlist_destination'),
+            }
+            for f in allowed
+        ],
         'bait_trail_report': trail_doc,
         'agent_policy': {
             'max_attempts': 2,
@@ -507,6 +736,35 @@ def _static_finding(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _trace_partial_coverage(trace: Dict[str, Any]) -> bool:
+    """
+    @brief Return True when a side trace reports incomplete monitoring.
+    @param trace Base or head trace dictionary.
+    """
+    cov = trace.get('coverage') if isinstance(trace.get('coverage'), dict) else {}
+    if cov.get('partial_coverage'):
+        return True
+    if cov.get('errors'):
+        return True
+    if cov and (cov.get('strace') is False or cov.get('inotify') is False or cov.get('proxy') is False):
+        return True
+    for target in trace.get('targets') or []:
+        if target.get('harness_error'):
+            return True
+        tcov = target.get('coverage') if isinstance(target.get('coverage'), dict) else {}
+        if tcov.get('partial_coverage') or tcov.get('errors'):
+            return True
+        if tcov and (tcov.get('strace') is False or tcov.get('inotify') is False or tcov.get('proxy') is False):
+            return True
+    if trace.get('errors'):
+        # Only treat monitor-ish errors as coverage gaps.
+        for err in trace.get('errors') or []:
+            text = str(err).lower()
+            if any(token in text for token in ('strace', 'inotify', 'proxy', 'monitor', 'coverage', 'self-test')):
+                return True
+    return False
+
+
 def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str, Any]) -> str:
     """
     @brief Render the Bait Trail sandbox summary Markdown.
@@ -518,16 +776,47 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
     blocking = [f for f in result.get('findings') or [] if f.get('blocking')]
     warnings = [f for f in result.get('findings') or [] if not f.get('blocking')]
 
+    if result.get('partial_coverage') or result.get('coverage') == 'partial_coverage':
+        lines.append('## Agent-Boundary: PARTIAL COVERAGE')
+        lines.append('')
+        lines.append(
+            'A required monitor (strace, inotify, proxy, or self-test) was missing or failed, '
+            'so this run must not be treated as a clean pass.'
+        )
+        lines.append('')
+        if blocking:
+            lines.append(f'{len(blocking)} blocking finding(s) were still recorded.')
+            lines.append('')
+        return '\n'.join(lines)
+
     if result.get('installation_pr') and not blocking:
+        inventory = result.get('installation_inventory') or {}
+        paths = list(inventory.get('agent_paths') or [])
+        caps = list(inventory.get('capabilities') or [])
         lines.append('## Agent-Boundary: installation complete')
         lines.append('')
-        lines.append('Existing settings did not fail this check.')
-        lines.append('')
-        lines.append('<details><summary>Agent Surface Inventory</summary>')
-        lines.append('')
-        lines.append('Agent-Boundary was newly added. No other agent files changed.')
-        lines.append('')
-        lines.append('</details>')
+        if paths or caps:
+            lines.append('Existing agent settings were not tested.')
+            lines.append(
+                f'Found {len(paths) or len(caps)} existing agent surface(s). '
+                'Future pull requests will test agent settings and scripts that they change.'
+            )
+            lines.append('')
+            lines.append('<details><summary>Agent Surface Inventory (not detonated in installation mode)</summary>')
+            lines.append('')
+            for path in paths[:40]:
+                lines.append(f'- `{sanitise_text(str(path))}`')
+            for cap in caps[:40]:
+                lines.append(
+                    f"- `{sanitise_text(str(cap.get('capability_type')))}` "
+                    f"`{sanitise_text(str(cap.get('trigger_class')))}` "
+                    f"via `{sanitise_text(str(cap.get('source_path')))}` "
+                    f"-> `{sanitise_text(str(cap.get('normalized_target')))}`"
+                )
+            lines.append('')
+            lines.append('</details>')
+        else:
+            lines.append('No existing agent config files were found in this repository.')
         return '\n'.join(lines)
 
     if result.get('mode') == 'empty' and not blocking:
@@ -583,7 +872,16 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
                     f"Preserve: {sanitise_text(str(rem.get('preserve_behaviour') or ''))}"
                 )
                 lines.append('')
-            if finding.get('allowlistable') and finding.get('allowlist_fingerprint'):
+            # Never offer intentional-connection approval on credential leaks.
+            if (
+                finding.get('allowlistable')
+                and finding.get('allowlist_fingerprint')
+                and str(finding.get('rule_id') or '') not in {'AB-DYN-CANARY', 'AB-DYN-PERSIST'}
+                and 'canary' not in str(finding.get('message') or '').lower()
+                and 'fake' not in str(finding.get('message') or '').lower()
+            ):
+                import datetime as dt
+                example_expires = (dt.date.today() + dt.timedelta(days=30)).isoformat()
                 lines.append('<details><summary>Approve this connection intentionally</summary>')
                 lines.append('')
                 lines.append('Merge this into `.agent-boundary-allow.yaml` on the **base** branch, then update this PR:')
@@ -592,8 +890,8 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
                 lines.append('exceptions:')
                 lines.append(f"- fingerprint: {finding.get('allowlist_fingerprint')}")
                 lines.append(f"  rule_id: {finding.get('rule_id')}")
-                lines.append('  reason: intentional service check')
-                lines.append('  expires: 2027-03-01')
+                lines.append('  reason: intentional outbound check for a known service')
+                lines.append(f'  expires: {example_expires}')
                 lines.append('```')
                 lines.append('')
                 lines.append('</details>')
@@ -608,6 +906,21 @@ def render_summary(result: Dict[str, Any], base: Dict[str, Any], head: Dict[str,
                 f"{idx}. `{finding.get('rule_id')}`: {sanitise_text(str(finding.get('message')))} "
                 '**This does not block merging.**'
             )
+        lines.append('')
+
+    used = result.get('allowlisted') or []
+    if used:
+        lines.append('<details><summary>Allowlist approvals used</summary>')
+        lines.append('')
+        for item in used:
+            lines.append(
+                f"- `{sanitise_text(str(item.get('rule_id')))}` "
+                f"reason=`{sanitise_text(str(item.get('reason') or ''))}` "
+                f"expires=`{sanitise_text(str(item.get('expires') or ''))}` "
+                f"destination=`{sanitise_text(str(item.get('destination') or ''))}`"
+            )
+        lines.append('')
+        lines.append('</details>')
         lines.append('')
 
     if warnings and blocking:
@@ -653,7 +966,7 @@ def emit_result(
             f"Fix: {rem.get('remove') or ''} "
             f"[{finding.get('id')}|{finding.get('action')}]"
         )
-        _annotation(level, str(finding.get('file') or '.'), finding.get('line') or 1, msg)
+        _annotation(level, str(finding.get('file') or '.'), finding.get('line'), msg)
 
     if result.get('installation_pr') and not result.get('blocking_count'):
         _annotation('notice', '.chainguard/ci.yaml', 1, 'Agent-Boundary inventory notice')

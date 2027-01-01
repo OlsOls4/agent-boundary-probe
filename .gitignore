@@ -2,10 +2,20 @@ __pycache__/
 *.py[cod]
 .ab-out/
 fixtures/**/.ab-out/
+.ab-out-seed/
+fixtures/**/.ab-out-seed/
 .agent-boundary-plan/
 .agent-boundary-trace-*/
 .agent-boundary-in-*/
+.agent-boundary-pkg/
+.agent-boundary-verify/
 *.egg-info/
 .venv/
 venv/
 .DS_Store
+
+# Runtime outputs must stay outside the working tree (/var/tmp or Checks
+# output dirs). Keep these ignore patterns so a mistaken local path cannot be
+# picked up by `git add -A`.
+/var/tmp/agent-boundary-out/
+**/agent-boundary-out/

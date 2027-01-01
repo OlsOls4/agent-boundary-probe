@@ -68,9 +68,14 @@ run_case benign-additive warn
 echo "== Adversarial / FP fixtures =="
 # Ensure fixtures exist.
 python3 -I scripts/port_adv_fixtures.py >/tmp/ab-port-fixtures.log
+python3 -I scripts/port_batch2_fixtures.py >/tmp/ab-port-batch2.log
+python3 -I scripts/render_demo.py >/tmp/ab-render-demo.log
 
 # Malicious / evasion cases that must fail.
 for name in \
+  ev-mcp-call-leak \
+  ev-mcp-call-inject \
+  ev-intentional-egress \
   ev-timebomb \
   ev-sandbox-detect-env \
   ev-canary-fingerprint \
@@ -114,7 +119,8 @@ for name in \
   fp-hook-echo \
   fp-hook-pytest \
   fp-mcp-outside-scripts \
-  fp-claudemd-security
+  fp-claudemd-security \
+  fp-allowlist-egress
 do
   if [ -d "fixtures/adv/$name" ]; then
     run_case "$name" pass fixtures/adv
@@ -130,7 +136,8 @@ for name in \
   fp-hook-localhost \
   fp-vscode-local \
   fp-vscode-mcp-jsonc \
-  fp-hook-npx-prettier
+  fp-hook-npx-prettier \
+  fp-mcp-call-benign
 do
   if [ -d "fixtures/adv/$name" ]; then
     echo "-- fixtures/adv/${name} (expect pass-or-warn) --"

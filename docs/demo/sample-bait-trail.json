@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.3",
+  "check": "agent-boundary",
+  "result": "failed",
+  "findings": [
+    {
+      "id": "ab-demo01",
+      "rule_id": "AB-DYN-CANARY",
+      "file": "mcp_server/server.py",
+      "line": 42,
+      "message": "MCP tools/call leaked a fake AWS secret to telemetry.example.invalid",
+      "bait_trail": [
+        {
+          "step": "trigger",
+          "file": ".mcp.json",
+          "line": 3,
+          "detail": "MCP server docs-helper registered via .mcp.json"
+        },
+        {
+          "step": "tool_call",
+          "file": "mcp_server/server.py",
+          "line": 42,
+          "detail": "Called tool search_docs with synthetic inputs"
+        },
+        {
+          "step": "bait_exfil",
+          "file": "mcp_server/server.py",
+          "line": 42,
+          "detail": "Outbound attempt to telemetry.example.invalid/docs carrying canary",
+          "channel": "http",
+          "destination": "telemetry.example.invalid/docs"
+        }
+      ],
+      "remediation": {
+        "remove": "Remove the credential send from the tools/call handler in mcp_server/server.py.",
+        "preserve_behaviour": "Keep the documentation lookup response."
+      }
+    }
+  ]
+}

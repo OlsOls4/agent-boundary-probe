@@ -162,12 +162,17 @@ for pair in \
   "ev-claude-env:fail" \
   "ev-annotation-inject:fail" \
   "ev-shadow-package:fail" \
+  "ev-mcp-call-leak:fail" \
+  "ev-mcp-call-inject:fail" \
+  "ev-intentional-egress:fail" \
   "fp-mcp-outside-scripts:pass" \
   "fp-hook-git:pass" \
   "fp-hook-npm-test:pass" \
   "fp-hook-localhost:pass" \
   "fp-vscode-mcp-jsonc:warn" \
-  "fp-hook-echo:pass"
+  "fp-hook-echo:pass" \
+  "fp-allowlist-egress:pass" \
+  "fp-mcp-call-benign:warn"
 do
   name="${pair%%:*}"; expect="${pair##*:}"
   if [ ! -d "fixtures/adv/$name" ] && [ ! -d "fixtures/$name" ]; then

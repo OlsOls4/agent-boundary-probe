@@ -89,6 +89,7 @@ environment:
 checks:
   agent-boundary-plan:
     description: "Layer 1: Base vs HEAD transitive agent capability graph and detonation plan"
+    policy: blocking
     shell: bash
     timeout: 3m
     outputs:
@@ -99,6 +100,7 @@ checks:
 
   agent-boundary-detonate-base:
     description: "Layer 2 (Base): Offline non-root canary-box detonation of Base hooks and local MCP servers"
+    policy: blocking
     needs: [agent-boundary-plan]
     inputs:
       - path: .agent-boundary-in-plan
@@ -114,6 +116,7 @@ python3 -I -m agent_boundary detonate --side base --plan .agent-boundary-in-plan
 
   agent-boundary-detonate-head:
     description: "Layer 2 (HEAD): Offline non-root canary-box detonation of PR hooks and local MCP servers"
+    policy: blocking
     needs: [agent-boundary-plan]
     inputs:
       - path: .agent-boundary-in-plan
@@ -128,7 +131,8 @@ python3 -I -m agent_boundary detonate --side base --plan .agent-boundary-in-plan
 python3 -I -m agent_boundary detonate --side head --plan .agent-boundary-in-plan/plan.json --out .agent-boundary-trace-head''')}
 
   agent-boundary-verify:
-    description: "Diffs Base vs HEAD graphs and runtime traces; emits Fix Card and MCP JSON v1.3"
+    description: "Diffs Base vs HEAD graphs and runtime traces; emits Bait Trail Fix Card and MCP JSON v1.3"
+    policy: blocking
     needs: [agent-boundary-plan, agent-boundary-detonate-base, agent-boundary-detonate-head]
     inputs:
       - path: .agent-boundary-in-plan
@@ -137,10 +141,14 @@ python3 -I -m agent_boundary detonate --side head --plan .agent-boundary-in-plan
         from: {{ check: agent-boundary-detonate-base, output: trace }}
       - path: .agent-boundary-in-head
         from: {{ check: agent-boundary-detonate-head, output: trace }}
+    outputs:
+      report:
+        path: .agent-boundary-verify
     shell: bash
     timeout: 2m
     script: |
-{check_script('''python3 -I -m agent_boundary verify --plan .agent-boundary-in-plan/plan.json --base .agent-boundary-in-base/trace.json --head .agent-boundary-in-head/trace.json''')}
+{check_script('''mkdir -p .agent-boundary-verify
+python3 -I -m agent_boundary verify --plan .agent-boundary-in-plan/plan.json --base .agent-boundary-in-base/trace.json --head .agent-boundary-in-head/trace.json --out .agent-boundary-verify''')}
 '''
     out = root / '.chainguard' / 'ci.yaml'
     out.parent.mkdir(parents=True, exist_ok=True)

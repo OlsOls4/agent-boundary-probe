@@ -198,6 +198,29 @@ def build_plan(
             action='stop',
         ))
 
+    inventory_paths = sorted({
+        p for p in set(base_tree) | set(head_tree)
+        if surfaces.is_agent_path(p)
+    })
+    inventory_caps = []
+    for cap in list(base_graph.capabilities) + list(head_graph.capabilities):
+        inventory_caps.append({
+            'agent_surface': cap.agent_surface,
+            'trigger_class': cap.trigger_class,
+            'capability_type': cap.capability_type,
+            'normalized_target': cap.normalized_target,
+            'source_path': cap.source_path,
+        })
+    # Deduplicate inventory rows.
+    seen_inv = set()
+    inventory_unique = []
+    for row in inventory_caps:
+        key = (row['source_path'], row['capability_type'], row['normalized_target'], row['trigger_class'])
+        if key in seen_inv:
+            continue
+        seen_inv.add(key)
+        inventory_unique.append(row)
+
     plan: Dict[str, Any] = {
         'schema_version': '1.3',
         'check': 'agent-boundary',
@@ -218,6 +241,10 @@ def build_plan(
         'files_head': sorted(head_paths),
         'allowlist_exceptions': allow_exceptions,
         'allowlist_error': allow_error,
+        'installation_inventory': {
+            'agent_paths': inventory_paths,
+            'capabilities': inventory_unique[:100],
+        },
     }
     plan['plan_sha256'] = gitutil.canonical_json_sha256(
         {k: v for k, v in plan.items() if k != 'plan_sha256'}

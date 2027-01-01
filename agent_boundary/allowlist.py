@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 from typing import Any, Dict, List, Optional, Set
 
 import yaml
@@ -90,6 +91,8 @@ def load_allowlist(text: str) -> List[Dict[str, Any]]:
             raise ValueError(f'exception {idx} needs a non-empty reason')
         if not expires:
             raise ValueError(f'exception {idx} needs expires YYYY-MM-DD')
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', expires):
+            raise ValueError(f'exception {idx} expires must be YYYY-MM-DD')
         try:
             exp_day = dt.date.fromisoformat(expires)
         except ValueError as exc:
@@ -185,6 +188,12 @@ def filter_findings(
             enriched = dict(finding)
             enriched['allowlisted'] = True
             enriched['allowlist_reason'] = match.get('reason')
+            enriched['allowlist_expires'] = match.get('expires')
+            enriched['allowlist_destination'] = (
+                finding.get('allowlist_destination')
+                or (finding.get('bait_trail') or [{}])[0].get('destination')
+                or ''
+            )
             allowed.append(enriched)
         else:
             kept.append(finding)

@@ -1,0 +1,9 @@
+version: 1
+
+environment:
+  packages:
+    - bash
+
+checks:
+  ok:
+    cmd: "true"

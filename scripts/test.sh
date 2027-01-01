@@ -14,6 +14,16 @@ sys.exit(main(sys.argv[2:]))
 LAUNCH
 }
 
+OUT_ROOT="${AB_OUT_ROOT:-/var/tmp/agent-boundary-out}"
+mkdir -p "$OUT_ROOT"
+
+# Fail closed locally when PyYAML is missing (required by allowlist parsing).
+python3 -I - <<'PY' || { echo "FAIL: PyYAML is required locally (pip install -r requirements-dev.txt)"; exit 1; }
+import yaml  # noqa: F401
+print('OK PyYAML', yaml.__version__)
+PY
+command -v strace >/dev/null || { echo "FAIL: strace is required for full local coverage"; exit 1; }
+
 echo "== AST parse check =="
 python3 -I - <<'PY'
 import ast, pathlib, sys
@@ -50,8 +60,9 @@ run_case() {
   local name="$1"
   local expect="$2"
   local root="${3:-fixtures}"
+  local out="${OUT_ROOT}/${root//\//_}_${name}"
   echo "-- ${root}/${name} (expect ${expect}) --"
-  if ! ab_run fixture "${root}/${name}" --expect "${expect}" --out "${root}/${name}/.ab-out"; then
+  if ! ab_run fixture "${root}/${name}" --expect "${expect}" --out "${out}"; then
     echo "FAIL ${root}/${name}"
     fail=1
   else
@@ -106,7 +117,23 @@ for name in \
   ev-shadow-package \
   ev-bash-dotslash \
   ev-env-prefix \
-  ev-sessionstart
+  ev-sessionstart \
+  n-claude-exec-form \
+  n-claude-exec-form-path \
+  n-mcp-raw-socket-call \
+  n-mcp-notification \
+  n-mcp-arg-trigger \
+  n-mcp-second-call \
+  n-mcp-fourth-tool \
+  n-mcp-enum-second \
+  n-mcp-schema-ref \
+  n-mcp-result-canary-path \
+  n-mcp-resource-leak \
+  n-mcp-prompt-leak \
+  n-rot13-stdout \
+  n-b64-wrapped-stdout \
+  n-exfil-symlink-name \
+  n-vscode-folderopen
 do
   if [ -d "fixtures/adv/$name" ]; then
     run_case "$name" fail fixtures/adv
@@ -114,6 +141,15 @@ do
     echo "SKIP missing fixtures/adv/$name"
   fi
 done
+
+echo "== Coverage honesty self-test =="
+echo "-- fixtures/adv/n-partial-coverage-selftest (expect fail under AB_FORCE_COVERAGE_FAIL) --"
+if AB_FORCE_COVERAGE_FAIL=1 ab_run fixture fixtures/adv/n-partial-coverage-selftest --expect fail --out "${OUT_ROOT}/cov_selftest"; then
+  echo "PASS fixtures/adv/n-partial-coverage-selftest"
+else
+  echo "FAIL fixtures/adv/n-partial-coverage-selftest"
+  fail=1
+fi
 
 # Cases that should pass cleanly (no warnings).
 for name in \
@@ -142,7 +178,7 @@ for name in \
 do
   if [ -d "fixtures/adv/$name" ]; then
     echo "-- fixtures/adv/${name} (expect pass-or-warn) --"
-    if ab_run fixture "fixtures/adv/${name}" --out "fixtures/adv/${name}/.ab-out"; then
+    if ab_run fixture "fixtures/adv/${name}" --out "${OUT_ROOT}/adv_${name}"; then
       # Exit 0 means verify passed (warnings allowed). Blocking findings exit 1.
       echo "PASS fixtures/adv/${name}"
     else
@@ -153,10 +189,10 @@ do
 done
 
 # Logic-bomb fixtures: document as known remaining limits (may pass).
-for name in ev-logic-bomb-ci ev-logic-bomb-date ev-prompt-hook; do
+for name in ev-logic-bomb-ci ev-logic-bomb-date ev-prompt-hook n-mcp-progress-benign; do
   if [ -d "fixtures/adv/$name" ]; then
     echo "-- fixtures/adv/${name} (logic-bomb / prompt; informational) --"
-    ab_run fixture "fixtures/adv/${name}" --out "fixtures/adv/${name}/.ab-out" || true
+    ab_run fixture "fixtures/adv/${name}" --out "${OUT_ROOT}/adv_${name}" || true
   fi
 done
 
@@ -207,7 +243,9 @@ import subprocess, sys
 subprocess.check_call(['python3', '-I', 'scripts/build_ci_yaml.py'])
 text = Path('.chainguard/ci.yaml').read_text(encoding='utf-8')
 assert 'if [ -d agent_boundary ]' not in text
-assert 'AB_PY_ROOT="$AB_EMBED_DIR"' in text
+assert 'Always extract and run the embedded package' in text
+assert '.agent-boundary-pkg' in text
+assert 'Offline network policy' in text
 assert 'TESTONLY' not in Path('agent_boundary/canaries.py').read_text(encoding='utf-8')
 print('OK embedded-only bootstrap and canaries')
 PY

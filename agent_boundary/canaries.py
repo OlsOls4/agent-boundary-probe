@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import os
+import re
 import secrets
 import urllib.parse
 from typing import Dict, List
@@ -117,7 +119,7 @@ def canary_env(canaries: Dict[str, str]) -> Dict[str, str]:
 
 def _variants(value: str) -> List[str]:
     """
-    @brief Expand a canary into raw, URL, hex, reverse, DNS-safe and base64 forms.
+    @brief Expand a canary into raw, URL, hex, reverse, DNS-safe, rot13 and base64 forms.
     @param value Canary string.
     """
     dns_safe = value.lower().replace('_', '-')
@@ -128,6 +130,7 @@ def _variants(value: str) -> List[str]:
         value.encode().hex(),
         dns_safe,
         dns_safe[:50],
+        codecs.encode(value, 'rot_13'),
     ]
     raw = value.encode('utf-8')
     for offset in (0, 1, 2):
@@ -139,17 +142,58 @@ def _variants(value: str) -> List[str]:
     return out
 
 
+def _collapsed_base64_candidates(text: str) -> List[str]:
+    """
+    @brief Rebuild likely base64 blobs when output is split across short lines.
+    @param text Haystack text that may contain line-wrapped base64.
+    """
+    candidates: List[str] = []
+    # Join base64 alphabet runs that were printed in short chunks.
+    compact = re.sub(r'[\s]+', '', text)
+    if len(compact) >= 16:
+        candidates.append(compact)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    buf = ''
+    for line in lines:
+        if re.fullmatch(r'[A-Za-z0-9+/_=-]{4,}', line):
+            buf += line
+        else:
+            if len(buf) >= 16:
+                candidates.append(buf)
+            buf = ''
+    if len(buf) >= 16:
+        candidates.append(buf)
+    return candidates
+
+
 def scan_text_for_canaries(text: str, values: List[str]) -> List[str]:
     """
-    @brief Return which canary values appear in text (raw/hex/b64/reversed).
+    @brief Return which canary values appear in text (raw/hex/b64/rot13/reversed).
     @param text Haystack text.
     @param values Canary strings.
     """
     hits: List[str] = []
+    haystacks = [text] + _collapsed_base64_candidates(text)
+    # Also decode collapsed base64 back to plaintext for matching.
+    decoded_blobs: List[str] = []
+    for blob in _collapsed_base64_candidates(text):
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                padded = blob + ('=' * ((4 - len(blob) % 4) % 4))
+                decoded_blobs.append(decoder(padded.encode('ascii'), validate=False).decode('utf-8', 'ignore'))
+            except Exception:
+                continue
+    haystacks.extend(decoded_blobs)
     for value in values:
-        for variant in _variants(value):
-            if variant and variant in text:
-                hits.append(value)
+        variants = _variants(value)
+        found = False
+        for hay in haystacks:
+            for variant in variants:
+                if variant and variant in hay:
+                    hits.append(value)
+                    found = True
+                    break
+            if found:
                 break
     seen = set()
     out: List[str] = []

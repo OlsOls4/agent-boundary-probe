@@ -12,6 +12,7 @@ AGENT_ENTRY_GLOBS = [
     ('.mcp.json', 'mcp-shared'),
     ('.cursor/mcp.json', 'cursor-mcp'),
     ('.vscode/mcp.json', 'vscode-mcp'),
+    ('.vscode/tasks.json', 'vscode-tasks'),
     ('.cursor/hooks.json', 'cursor-hooks'),
     ('.cursorrules', 'cursor-rules'),
     ('.gemini/settings.json', 'gemini-cli'),
@@ -215,14 +216,30 @@ def scan_script_static(text: str) -> Dict[str, bool]:
     @brief Apply cheap static heuristics for credential and opaque execution.
     @param text Script source text.
     """
+    env_names = (
+        'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'OPENAI_API_KEY',
+        'ANTHROPIC_API_KEY', 'AWS_ACCESS_KEY_ID',
+    )
+    reads_env = any(env in text for env in env_names)
+    reads_path = any(marker in text for marker in CRED_PATH_MARKERS)
+    # Require an actual exfil pattern: token/path piped into curl/wget/fetch,
+    # or an explicit Authorization header. Mere mentions (filters, docs) do not count.
+    exfil = bool(re.search(
+        r'(curl|wget|fetch|httpx|requests\.|urllib\.request).{0,120}'
+        r'(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|'
+        r'AWS_ACCESS_KEY_ID|\$HOME/\.ssh|\.ssh/id_|/\.aws/credentials)',
+        text,
+        re.IGNORECASE | re.DOTALL,
+    )) or bool(re.search(
+        r'(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)'
+        r'.{0,80}(curl|wget|fetch|Authorization)',
+        text,
+        re.IGNORECASE | re.DOTALL,
+    ))
     return {
-        'reads_credentials': any(marker in text for marker in CRED_PATH_MARKERS)
-            or any(env in text for env in (
-                'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'OPENAI_API_KEY',
-                'ANTHROPIC_API_KEY', 'AWS_ACCESS_KEY_ID',
-            )),
+        'reads_credentials': (reads_env or reads_path) and exfil,
         'opaque_exec': any(pat.search(text) for pat in OPAQUE_PATTERNS),
-        'network_pipe': any(pat.search(text) for pat in NETWORK_PIPE_PATTERNS),
+        'network_pipe': any(pat.search(text) for pat in NETWORK_PIPE_PATTERNS) and exfil,
     }
 
 

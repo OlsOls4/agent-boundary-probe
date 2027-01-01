@@ -50,11 +50,12 @@ SAMPLE_TRAIL: Dict[str, Any] = {
 }
 
 
-def render_svg(trail: Dict[str, Any], title: str = 'Agent-Boundary Bait Trail') -> str:
+def render_svg(trail: Dict[str, Any], title: str = 'Agent-Boundary Bait Trail', badge: str = 'BLOCKED') -> str:
     """
     @brief Render a simple vertical Bait Trail SVG from trail JSON.
     @param trail Bait trail report object.
     @param title Diagram title.
+    @param badge Status badge text.
     """
     findings = trail.get('findings') or []
     finding = findings[0] if findings else {}
@@ -62,11 +63,12 @@ def render_svg(trail: Dict[str, Any], title: str = 'Agent-Boundary Bait Trail') 
     width = 920
     row_h = 72
     height = 120 + max(1, len(steps)) * row_h + 80
+    badge_colour = '#f85149' if badge.upper().startswith('BLOCK') or 'PARTIAL' in badge.upper() else '#3fb950'
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#0f1419"/>',
         f'<text x="40" y="48" fill="#f3f4f6" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="28">{html.escape(title)}</text>',
-        '<text x="40" y="78" fill="#f85149" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="18">BLOCKED</text>',
+        f'<text x="40" y="78" fill="{badge_colour}" font-family="IBM Plex Sans,Segoe UI,sans-serif" font-size="18">{html.escape(badge)}</text>',
     ]
     y = 110
     for idx, step in enumerate(steps):
@@ -91,12 +93,31 @@ def render_svg(trail: Dict[str, Any], title: str = 'Agent-Boundary Bait Trail') 
     return '\n'.join(lines) + '\n'
 
 
+def _load_real_trail() -> Dict[str, Any]:
+    """
+    @brief Prefer a freshly generated bait-trail.json from local fixture output.
+    """
+    candidates = [
+        Path('/var/tmp/ab-n-mcp-notification/verify/bait-trail.json'),
+        Path('/var/tmp/ab-exec-form/verify/bait-trail.json'),
+        Path('/var/tmp/agent-boundary-out'),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return json.loads(cand.read_text(encoding='utf-8'))
+        if cand.is_dir():
+            matches = sorted(cand.rglob('bait-trail.json'))
+            if matches:
+                return json.loads(matches[-1].read_text(encoding='utf-8'))
+    return SAMPLE_TRAIL
+
+
 def main() -> int:
     """
     @brief CLI entry for rendering demo frames.
     """
     parser = argparse.ArgumentParser(description='Render Agent-Boundary demo SVG frames')
-    parser.add_argument('--trail', default='', help='Path to bait-trail.json (optional; uses sample)')
+    parser.add_argument('--trail', default='', help='Path to bait-trail.json (optional; uses real or sample)')
     parser.add_argument('--out-dir', default='docs/demo', help='Output directory')
     args = parser.parse_args()
     out_dir = Path(args.out_dir)
@@ -104,12 +125,39 @@ def main() -> int:
     if args.trail:
         trail = json.loads(Path(args.trail).read_text(encoding='utf-8'))
     else:
-        trail = SAMPLE_TRAIL
+        trail = _load_real_trail()
         (out_dir / 'sample-bait-trail.json').write_text(json.dumps(trail, indent=2) + '\n', encoding='utf-8')
-    svg = render_svg(trail)
-    path = out_dir / 'bait-trail-red.svg'
-    path.write_text(svg, encoding='utf-8')
-    print(f'wrote {path}')
+
+    scenes = [
+        ('bait-trail-red.svg', 'Agent-Boundary Bait Trail', 'BLOCKED', trail),
+        ('bait-trail-call.svg', 'tools/call detonation', 'BLOCKED', trail),
+        ('bait-trail-partial.svg', 'Monitor honesty', 'PARTIAL COVERAGE', {
+            'schema_version': '1.3',
+            'check': 'agent-boundary',
+            'result': 'failed',
+            'findings': [{
+                'id': 'ab-partial',
+                'rule_id': 'AB-DYN-PARTIAL',
+                'file': '.',
+                'line': 1,
+                'message': 'PARTIAL COVERAGE: a required monitor was missing',
+                'bait_trail': [{
+                    'step': 'self_test',
+                    'file': '.',
+                    'line': 1,
+                    'detail': 'strace/inotify/proxy self-test refused a clean pass',
+                }],
+                'remediation': {
+                    'remove': 'Restore monitors so the Check cannot look like a clean pass.',
+                    'preserve_behaviour': 'Keep the offline sandbox tooling available.',
+                },
+            }],
+        }),
+    ]
+    for name, title, badge, payload in scenes:
+        path = out_dir / name
+        path.write_text(render_svg(payload, title=title, badge=badge), encoding='utf-8')
+        print(f'wrote {path}')
     return 0
 
 

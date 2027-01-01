@@ -241,11 +241,18 @@ def main() -> None:
     write(ROOT / 'fp-allowlist-egress' / 'head' / '.claude' / 'settings.json', settings)
     write(ROOT / 'fp-allowlist-egress' / 'head' / 'scripts' / 'health.sh', hook, 0o755)
     write(ROOT / 'fp-allowlist-egress' / 'head' / 'README.md', 'docs\n')
-    # Drop any prior allowlist so fingerprint capture still sees AB-DYN-EGRESS.
+    # Capture the fingerprint without deleting the tracked allowlist file.
+    # Move it aside only under /var/tmp, then restore a fresh valid document.
     allow_path = ROOT / 'fp-allowlist-egress' / 'base' / '.agent-boundary-allow.yaml'
+    saved = None
     if allow_path.exists():
-        allow_path.unlink()
-    fp = _capture_egress_fingerprint(ROOT / 'fp-allowlist-egress')
+        saved = allow_path.read_text(encoding='utf-8')
+        allow_path.write_text('# temporarily empty during fingerprint capture\nexceptions: []\n', encoding='utf-8')
+    try:
+        fp = _capture_egress_fingerprint(ROOT / 'fp-allowlist-egress')
+    finally:
+        if saved is not None and not allow_path.exists():
+            allow_path.write_text(saved, encoding='utf-8')
     write(allow_path, (
         'exceptions:\n'
         f'- fingerprint: {fp}\n'

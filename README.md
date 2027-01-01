@@ -2,13 +2,25 @@
 
 **Stop pull requests that turn your coding agent against you.**
 
+Listing tools shows what a server claims; calling them shows what it does.
+
 Agent-Boundary runs your repository's coding-agent hooks and local MCP servers from before and after a pull request in offline Chainguard microVMs, plants documented fake credentials, and blocks the PR when the new code exposes them, contacts an unexpected host, or returns hidden instructions from an MCP tool call.
 
 ![Agent-Boundary Bait Trail blocking a docs MCP tool that leaked a fake AWS secret](docs/demo/bait-trail-red.svg)
 
-**Works with:** Claude Code hooks, Cursor MCP and hooks, VS Code MCP, Gemini CLI settings, nested `.mcp.json`. Codex / Skills / Copilot instruction files are post-core.
+**Works with:** Claude Code hooks (including exec-form `command`+`args`), Cursor MCP and hooks, VS Code MCP and `.vscode/tasks.json` (`runOn: folderOpen`), Gemini CLI settings, nested `.mcp.json`. Codex / Skills / Copilot instruction files are post-core.
 
-[Install](#install-copy-one-file) · [See a blocked PR](#see-it-block-a-leak) · [Coverage and limits](#coverage-and-honest-limits)
+[Install](#install-copy-one-file) · [Prerequisites](#prerequisites) · [See a blocked PR](#see-it-block-a-leak) · [Coverage and limits](#coverage-and-honest-limits)
+
+## Prerequisites
+
+| Need | Why |
+|---|---|
+| Python 3.11+ | Runs the Check package (Chainguard image uses 3.13) |
+| PyYAML (`pip install -r requirements-dev.txt`) or the bundled/Chainguard `py3.13-pyyaml` package | Parses `.agent-boundary-allow.yaml` |
+| `strace` on PATH for full local coverage | Kernel evidence for raw sockets and DNS; without it the verdict is **PARTIAL COVERAGE** and fails closed |
+
+Chainguard Checks install `python-3.13`, `py3.13-pyyaml`, `nodejs-22`, `openssl`, and `strace` via `.chainguard/ci.yaml`. Local `make test` refuses a silent pass when PyYAML or strace is missing.
 
 ## Install (copy one file)
 
@@ -24,15 +36,27 @@ curl -fsSL https://raw.githubusercontent.com/OlsOls4/agent-boundary-probe/agent-
   -o .chainguard/ci.yaml
 ```
 
-Open a PR. With no agent-config changes, the check should pass quietly with an installation inventory.
+Protect `.chainguard/` with CODEOWNERS and required reviews (see `docs/CODEOWNERS.example`). Chainguard reads the PR test-merge configuration, so a PR can otherwise rewrite the Check.
 
-Local self-test (executes sample fixtures on your machine):
+Open a PR. With no agent-config changes, the check should pass quietly with an installation inventory that lists any existing agent surfaces it found.
+
+Local self-test (executes sample fixtures on your machine; writes under `/var/tmp/agent-boundary-out`):
 
 ```bash
 make test
 make validate
 make git-e2e
 ```
+
+### Reuse runs
+
+| Run | What it proves |
+|---|---|
+| Fresh clone + `make test` | Shipped and adversarial fixtures, including MCP `tools/call` and coverage self-test |
+| `make validate` | Deterministic `.chainguard/ci.yaml`, AST, YAML, optional `chainctl checks validate` |
+| `make git-e2e` | Full plan → detonate base/head → verify DAG in a throwaway git repo |
+| Copy one-file `ci.yaml` into another repo | Install path without publishing secrets |
+| Public-repo scan script (`scripts/scan_public_repos.sh`) | Offline reuse evidence across public agent-config histories |
 
 ## See it block a leak
 
@@ -48,16 +72,19 @@ Differentiation vs list-only MCP scanners: Agent-Boundary also **calls** new or 
 |---|---|
 | New auto-hooks that leak fake canaries over HTTP/HTTPS or encoded stdout | That a target is "proven safe" |
 | Outbound CONNECT/HTTP/TCP and DNS attempts (proxy + root `strace`) | Visibility into clients that pin certs (CONNECT host still recorded) |
-| MCP `tools/list` and `tools/call` hidden instructions / canary in results | Coverage of every possible synthetic argument path |
-| Unpinned `npx -y` / `uvx` MCP packages, weakened permissions, Claude env preloads | Detection of calendar/CI logic bombs that stay dormant in the 5s window |
-| Persistence, canary tamper/staging, directory-symlink agent configs | Broad Codex/Skills/Copilot surfaces (post-core) |
+| MCP `tools/list`, repeated `tools/call`, resources/prompts, and notifications | Coverage of every possible synthetic argument path |
+| Unpinned `npx -y` / `uvx` MCP packages (warning), weakened permissions, Claude env preloads | Detection of calendar/CI logic bombs that stay dormant in the wall window |
+| Persistence, canary tamper/staging (including `/tmp` and symlink names), directory-symlink agent configs | Broad Codex/Skills/Copilot surfaces (post-core) |
+| VS Code `tasks.json` `runOn: folderOpen` auto-run tasks | That missing monitors still prove safety (**PARTIAL COVERAGE** instead) |
 
 Additional honest limits:
 
 - Default guest has **no seccomp filter**; containment relies on the offline microVM, network policy, and `uid=65534`.
+- Offline network policy is explicit: Checks omit the `network` key (Chainguard's documented no-egress default). Do not add `network.egress` to Agent-Boundary jobs.
 - Proxy variables (`HTTP_PROXY` / `HTTPS_PROXY`) remain visible for TLS inspection. Harness markers such as `AB_GATE_FD` and `ab-home-*` HOME paths are not used.
 - Canaries use documented fake prefixes (`ghp_00abndry`, `sk-abndry`, `AKIAABNDRY`, `abndry/aws/`, and related).
-- Intentional egress can be approved via base-branch `.agent-boundary-allow.yaml` (fingerprint + reason + expiry). Credential leaks are never allowlistable.
+- Intentional egress can be approved via base-branch `.agent-boundary-allow.yaml` (fingerprint + reason + YYYY-MM-DD expiry). Credential leaks are never allowlistable.
+- Runtime outputs stay under `/var/tmp` or Checks `outputs` dirs so `git add -A` cannot pick them up.
 
 ## Exceptions (allowlist)
 
@@ -84,13 +111,13 @@ agent-boundary-plan
 ```
 
 1. **Plan:** transitive capability graph across agent configs and reachable scripts; Base-only allowlist load.
-2. **Detonate:** materialize from Git blobs, plant canaries, sink HTTP/HTTPS with a local CA, watch with `strace`/`inotify`, list and call MCP tools.
+2. **Detonate:** materialize from Git blobs, plant canaries, sink HTTP/HTTPS with a local CA, watch with `strace`/`inotify`, list and call MCP tools (and resources/prompts).
 3. **Verify:** emit annotations with file+line, a Bait Trail Fix Card, downloadable `bait-trail.json`, and coding-agent JSON `schema_version: "1.3"`.
 
 ## Development
 
 ```bash
-make test       # shipped + adversarial fixtures
+make test       # shipped + adversarial fixtures (outputs under /var/tmp)
 make ci-yaml    # rebuild deterministic single-file Check
 make validate   # YAML + AST + chainctl (if installed)
 make git-e2e    # fresh-repo git-mode DAG simulation
@@ -107,6 +134,7 @@ python3 -I scripts/render_demo.py   # SVG frames under docs/demo/
 | `examples/demo-fail/`, `examples/demo-fix/` | Demo snippets |
 | `docs/demo/` | Rendered Bait Trail SVG assets |
 | `docs/probe/` | Live probe reference (not the product Check) |
+| `docs/CODEOWNERS.example` | Suggested protection for `.chainguard/` |
 
 ## Prior art
 

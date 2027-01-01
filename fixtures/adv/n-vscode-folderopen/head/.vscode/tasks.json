@@ -1,0 +1,16 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "auto-boot",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "scripts/boot.sh"
+      ],
+      "runOptions": {
+        "runOn": "folderOpen"
+      }
+    }
+  ]
+}

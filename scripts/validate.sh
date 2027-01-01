@@ -52,7 +52,9 @@ fi
 
 if [ -x /tmp/chainctl ] || command -v chainctl >/dev/null 2>&1; then
   CH="$(command -v chainctl || echo /tmp/chainctl)"
-  "$CH" checks validate .
+  # Validate the repository gate file only. Nested fixture trees may contain
+  # illustrative .chainguard/ samples that are not live Checks config.
+  "$CH" checks validate .chainguard/ci.yaml
 else
   echo 'chainctl not installed; skipped'
 fi

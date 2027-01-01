@@ -48,6 +48,38 @@ def sanitise_text(text: str) -> str:
     return text[:500]
 
 
+def _clamp_annotation_line(file: str, line: Optional[int]) -> Optional[int]:
+    """
+    @brief Omit or clamp an annotation line when the file is missing or past EOF.
+    @param file Repository-relative source path.
+    @param line Optional 1-based line number.
+    """
+    if line is None:
+        return None
+    try:
+        line_no = int(line)
+    except (TypeError, ValueError):
+        return None
+    if line_no < 1:
+        line_no = 1
+    if not file or file == '.':
+        return None
+    if not os.path.isfile(file):
+        return None
+    try:
+        with open(file, encoding='utf-8', errors='replace') as handle:
+            count = 0
+            for count, _row in enumerate(handle, 1):
+                pass
+    except OSError:
+        return None
+    if count <= 0:
+        return None
+    if line_no > count:
+        return count
+    return line_no
+
+
 def _annotation(level: str, file: str, line: Optional[int], message: str) -> None:
     """
     @brief Emit a GitHub-style workflow annotation.
@@ -57,11 +89,49 @@ def _annotation(level: str, file: str, line: Optional[int], message: str) -> Non
     @param message Annotation body (no newlines).
     """
     message = sanitise_text(message)
+    raw_file = file
     file = sanitise_text(file).replace(' ', '')
     loc = f'file={file}'
-    if line:
-        loc += f',line={int(line)}'
+    clamped = _clamp_annotation_line(raw_file, line)
+    if clamped:
+        loc += f',line={int(clamped)}'
     print(f'::{level} {loc}::{message}', flush=True)
+
+
+def _finding_target_id(finding: Dict[str, Any]) -> str:
+    """
+    @brief Extract the detonation target id used as a bait-trail root cause.
+    @param finding Verify finding dictionary.
+    """
+    chain = finding.get('causal_chain') or []
+    if len(chain) >= 2:
+        return str(chain[1] or '')
+    return str(finding.get('file') or '')
+
+
+def _dedupe_shared_bait_trails(findings: List[Dict[str, Any]]) -> None:
+    """
+    @brief Keep one bait trail per target when canary and egress share that target.
+    @param findings Mutable finding list in display order.
+    """
+    by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for finding in findings:
+        if not (finding.get('bait_trail') or []):
+            continue
+        tid = _finding_target_id(finding)
+        if not tid:
+            continue
+        by_target.setdefault(tid, []).append(finding)
+    for items in by_target.values():
+        rules = {str(item.get('rule_id') or '') for item in items}
+        if 'AB-DYN-CANARY' not in rules or 'AB-DYN-EGRESS' not in rules:
+            continue
+        kept = False
+        for item in items:
+            if not kept:
+                kept = True
+                continue
+            item['bait_trail'] = []
 
 
 def _is_loopback(dest: str) -> bool:
@@ -408,6 +478,7 @@ def compare_traces(plan: Dict[str, Any], base: Dict[str, Any], head: Dict[str, A
         dedup[item['id']] = item
     findings = list(dedup.values())
     findings.sort(key=lambda f: (0 if f.get('blocking') else 1, f.get('rule_id') or '', f.get('id') or ''))
+    _dedupe_shared_bait_trails(findings)
 
     blocking = [f for f in findings if f.get('blocking')]
     warnings = [f for f in findings if not f.get('blocking')]
@@ -779,7 +850,7 @@ def emit_result(
             f"Fix: {rem.get('remove') or ''} "
             f"[{finding.get('id')}|{finding.get('action')}]"
         )
-        _annotation(level, str(finding.get('file') or '.'), finding.get('line') or 1, msg)
+        _annotation(level, str(finding.get('file') or '.'), finding.get('line'), msg)
 
     if result.get('installation_pr') and not result.get('blocking_count'):
         _annotation('notice', '.chainguard/ci.yaml', 1, 'Agent-Boundary inventory notice')

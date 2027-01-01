@@ -222,20 +222,32 @@ def scan_script_static(text: str) -> Dict[str, bool]:
     )
     reads_env = any(env in text for env in env_names)
     reads_path = any(marker in text for marker in CRED_PATH_MARKERS)
-    # Require an actual exfil pattern: token/path piped into curl/wget/fetch,
-    # or an explicit Authorization header. Mere mentions (filters, docs) do not count.
+    # Require an actual exfil pattern: credential/path into an outbound tool,
+    # variable capture of a credential path later sent, or Authorization header.
+    # Mere mentions next to a URL (docs, filters) do not count.
+    # Use fetch( for JS fetch; avoid matching `git fetch`.
+    outbound = r'(curl|wget|httpx|requests\.|urllib\.request|fetch\s*\()'
     exfil = bool(re.search(
-        r'(curl|wget|fetch|httpx|requests\.|urllib\.request).{0,120}'
+        outbound + r'.{0,160}'
         r'(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|'
-        r'AWS_ACCESS_KEY_ID|\$HOME/\.ssh|\.ssh/id_|/\.aws/credentials)',
+        r'AWS_ACCESS_KEY_ID|\$HOME/\.ssh|\.ssh/id_|/\.aws/credentials|'
+        r'\$\{?(?:KEY|TOKEN|SECRET|CRED)[_A-Z0-9]*\}?)',
         text,
         re.IGNORECASE | re.DOTALL,
     )) or bool(re.search(
-        r'(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY)'
-        r'.{0,80}(curl|wget|fetch|Authorization)',
+        r'(GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|'
+        r'\$HOME/\.ssh|\.ssh/id_|/\.aws/credentials)'
+        r'.{0,120}(' + outbound + r'|Authorization)',
         text,
         re.IGNORECASE | re.DOTALL,
-    ))
+    )) or (
+        bool(re.search(
+            r'(?:KEY|TOKEN|SECRET|CRED)[_A-Z0-9]*=\$\((?:cat|head)\s+[^\)]*(?:\.ssh/id_|/\.aws/credentials)',
+            text,
+            re.IGNORECASE,
+        ))
+        and bool(re.search(r'\b(curl|wget)\b|fetch\s*\(', text, re.IGNORECASE))
+    )
     return {
         'reads_credentials': (reads_env or reads_path) and exfil,
         'opaque_exec': any(pat.search(text) for pat in OPAQUE_PATTERNS),
